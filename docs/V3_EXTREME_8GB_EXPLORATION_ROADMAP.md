@@ -23,6 +23,22 @@
 | **7. MLP (`fc1 + SwiGLU + fc2`)** | **`1194.6 ms`** | **`59.7 s`** | **39.3%** | **`~101 s` (~30%)** | **INT8 算力天花板 (`60.5 TFLOPs/层`) + 中间带宽** |
 | **单步纯计算合计** | **`3040.2 ms`** | **`152.0 s/步`** | **100%** | **`~310–350 s/步`** | — |
 
+### 0.1.b 真机复盘对账：544p 一采 (`S = 45,283`) vs 1080p 二采 (`S = 155,443`)（2026-11-29 实测修正）
+
+> **⚠️ 重要勘误**：v1 初版任务书仅按 10s/15s 1080p（`131k–221k`）的注意力占比排序，导致对 544p 一采的 A1 收益严重高估。结合 **RTX 4060 Laptop 8GB / 32GB RAM** 真机对账修正如下：
+
+1. **544p 一采（`960×544, S=45,283, hc=2(g=28)`, `combat_1080p.json` 6 步 `beta57 + shift=12`, `sol_max_sigma=0.65`）**：
+   - 相对 `S=130,944`，线性项缩为 $r = 0.346\times$（MLP `~20.6s` + QKV/out `~10.1s` + 其余/PCIe/框架 `~9s` ≈ **`~40 s/步`**），而注意力按 $O(S^2)$ 塌缩为 $r^2 = 0.120\times$（**稠密 Sage2++ `~23.5s/步`** → 单步 `~63.5s`；**Sol-Attn 仅 `~9–10s/步`** → 单步 `~50–51s`，仅占单步 **`~18%`**）。
+   - 同时 `beta57 + shift=12` 的 6 步精确 sigma 为 **`[1.000, 0.984, 0.947, 0.871, 0.708, 0.352]`**：`sol_max_sigma=0.65` 导致 **前 5 步（83%）全部走稠密（实测 `63.8/63.8/64.2/64.6/61.5 s`）**，只有第 6 步（`0.352`，约 `51.1s`）触发 Sol-Attn！
+   - **一采 6 步（`369 s`）真实耗时构成**：**INT8 GEMM（MLP+QKV+out）`~50%`** + **高 sigma 稠密 Sage2++ `~30%`** + **Norm/RoPE/PCIe/框架 `~16%`** + **Sol-Attn 仅 `~3%–4%`** → A1 端到端收益理论 `< 1%`（实测 `0%`），A2 被 `MIN_STREAMING_TOKENS=65536` 正确关停。
+   - **一采 0 代码立省时间手段**：
+     - `combat_1080p.json` 在 `6ccea13f` 为修武戏 15s 运镜从 4 步升到 6 步并误将 `sol_max_sigma` 压到 `0.65`（其他三套工作流均为 **4 步 + `sol_max_sigma=0.90`**）；
+     - 切回 **4 步 `beta57 + shift=12`（`[1.000, 0.969, 0.871, 0.561]`）+ `sol_max_sigma=0.90`**（2 稠密 + 2 稀疏）：一采直接 **`6m09s → ~3m50s`（-38%）**；若武戏需保留 6 步，把 `sol_max_sigma` 从 `0.65` 调回 **`0.90`**（真正实现前 3 步稠密、后 3 步稀疏）也能立省 **`~26–28 s`**。
+2. **1080p 二采（`1920×1088, S=155,443, hc=3(g=20)`, 3–4 步全步低 sigma `Sol-Attn`）**：
+   - 单步约 `~195–200s`（`MLP ~71s (36%)` + `QKV/out ~35s (18%)` + `Sol-Attn ~77s (39%)` + 其余 `~15s (7%)`）；
+   - 这里 **A1 真实合理预期是 `~8%–10%`**（50 层加权降 Sol-Attn `~22%–26%`，原标 `15%–25%` 偏高），**A2 实打实省 `~1.5 GiB` QKV 显存 + `~8%–14%` 提速**；
+   - 但 32GB 系统 RAM 在二采首步极易因 `19.4 GB` INT8 权重 + 后台进程挤占触发 **`AIMDO malloc_graph` VBAR 映射失败**，**稳定内存/WDDM 护栏与降低总 token 数 $S$（Route 3）优先级必须压过纯注意力微调**。
+
 ### 0.2 源码级实测：`comfy_kitchen.backends.cuda._C.sol_attn_plan` 显存账本
 
 实测调用本机 `comfy_kitchen` CUDA `_C.sol_attn_plan(1, T, H, token_aug)` 得到的精确工作区字节数（`B=1, D=128`）：
@@ -75,21 +91,23 @@ flowchart TD
 
 > **注**：以下 4 条路线（**A1 → A4**）均面向 **10s–15s 1080p（`T = 130,944 ~ 221,184`）** 的注意力大头，每条都给出完整数学推导、底层原理、精确改动文件和可直接运行的验证测试。
 
-### 总览优先级矩阵（全部路线 E1–E6 整合版）
+### 总览优先级矩阵（2026-11-29 实测修正 · 基于现有 INT8 权重，暂无 INT4 模型前提）
 
-| 排序 | 编号 | 探索方向 | 命中瓶颈 | 15s 1080p 预估端到端提速 | 工程复杂度 | 画质风险 | `comfy_kitchen` 耦合 |
-|---:|---|---|---|---:|---|---|---|
-| **1** | **A1 (E1)** | **分层 U 型自适应 $(\tau_\ell, a_\ell)$ 与中层 `token_aug=0`** | Sol-Attn (`50%+`) + 显存 | **`15%–25%`**（+省 276–553MB） | 极低（~60 行） | 极低 | 零（纯公开参数） |
-| **2** | **A2 (新)** | **`Morton-Before-QKV` × 原生 `sol_attn_chunked` 流式引擎** | QKV/RoPE/Morton 带宽 + **激活显存减半** | **`12%–22%`**（15s 显存 `-50%`，解封 `hc=6`） | 中 | **零（数学等价）** | 低（探针包裹，自动回退） |
-| **3** | **A3 (E2)** | **Route 3 背景 Token 压缩（$\beta$ 质量守恒）× `Sol-Attn`** | **Attn ($S^2$) + MLP ($S$) 双杀** | **`1.7×–2.3×`** | 中高（复用 `route3/`） | 低–中（硬切断链护航） | 低（外接扩展） |
-| **4** | **E3** | **W6A8 / W4A8 / SVDQuant W4A4 分块流式 + 旋转 LoRA 接管** | MLP (`39%`) + 32GB 内存压力 | W6A8 省 3.5GB；SVDQuant W4A4 **`+30%–45%`** | 中 | W6A8 极低；W4A4 低–中 | 低（公开 Layout 探测） |
-| **5** | **A4 (E4)** | **15s 时间衰减 Radial Sparse ($O(T\log T)$) + 跨层路由复用** | 15s 长程 $O(T^2)$ 块对墙 | **`25%–50%`**（15s 越长越赚） | 高（自研 Triton/CUDA） | 低–中 | **零（独立内核）** |
-| **6** | **E5** | **独立 `csrc/` 融合 CUDA 核（`SwiGLU+ConvRot256+INT8`）** | MLP 中间 `560 GB/步` 带宽 | **`6%–12%`**（`-470 MB` 显存） | 中（CUDA C++17） | **零（数学等价）** | **零（独立 DLL）** |
-| **7** | **E6** | **WDDM 溢出哨兵 + 1-Block (`387 MB`) 极简异步双缓冲预取** | WDDM 掉速 + `1.64s` PCIe | **防掉速 + 藏掉 `1.6s/步`** | 中 | **零** | 零 |
+> **重排原则**：当前手头只有 `DaSiWa v5xs INT8` 权重（暂无现成 INT4 / `SVDQuant W4A4` 权重），且真机瓶颈是 **“一采 45k（50% INT8 GEMM + 30% 高 sigma 稠密）+ 二采 155k（32GB AIMDO VBAR 稳定性 + 54% GEMM + 39% Sol-Attn）”**。按**当下可用 × 全流程端到端 ROI** 重排如下：
+
+| 新排序 | 编号 | 探索方向 | 当前状态 | 一采 (`45k`) 收益 | 二采 (`155k`) 收益 | 画质风险 | 重排依据 |
+|---:|---|---|---|---:|---:|---|---|
+| **1** | **A3 (E2)** | **Route 3 背景 Token 压缩（$\beta$ 质量守恒）× `Sol-Attn`/稠密** | 待开发 | 中后步 **`-15%–25%`** | **`1.7×–2.2×` + 显存/VBAR `-40%`** | 低–中（硬切断链护航） | **现有 INT8 下唯一同时砍 MLP $O(S)$ 与 Attn $O(S^2)$ 的算法核弹**，二采直接用一采潜空间算掩码零误判，把 `155k` 打回 `~90k`。 |
+| **2** | **E6** | **WDDM / 32GB 系统 RAM / AIMDO 生存护栏 + 1-Block (`387 MB`) 异步预取** | 待开发 | 藏 PCIe **`-2.5%`** | **根治二采首步 VBAR 炸机** + 藏 PCIe | **零** | 二采第一步都能因系统 RAM 挤占触发 `AIMDO malloc_graph` 失败，二采前清缓存 + RAM/reserved 哨兵 + 自动退避 `hc` 是刚需底盘。 |
+| **3** | **E5a** | **独立 `csrc/` 融合 CUDA 核（`SwiGLU+ConvRot256+INT8`）** | 待开发 | **`-4%–7%`**（全步生效） | **`-5%–8%` + 显存 `-220~470 MB`** | **零（数学等价）** | 直接作用于现有 INT8 ConvRot，**不挑分辨率、不挑 `sol_max_sigma`、一采二采 50 层全命中**，零画质风险且顺手减显存峰值。 |
+| **4** | **A2** | **`Morton-Before-QKV` × 原生 `sol_attn_chunked` 流式引擎** | **已落地** | `0%`（`<65k` 自动关闭） | **`-8%–14%` + 显存 `-1.5~2.3 GiB`** | **零（数学等价）** | 修正定位为 **1080p 二采 / 15s 显存救命卡**（已通过 14/14 CUDA 测试，无需继续投入）。 |
+| **5** | **A1 (E1)** | **分层 U 型自适应 $(\tau_\ell, a_\ell)$ 与中层 `token_aug=0`** | **已落地** | **`~0%`（理论 `<1%`）** | **`-8%–10%`**（修正原虚高估） | 极低 | 已锁定 `d_tau >= 0`（14/14 通过），降级为“二采白嫖 ~9% 的低成本边角料”，**不再追加任何工时**。 |
+| **6** | **E3** | **`W6A8` / `W4A8` / `SVDQuant W4A4` 分块流式 + 离线 MLP W4A4 量化** | **后置（缺模型）** | 有 W4A4 时 `-20%–28%` | W6A8 省 `3.6 GB` RAM；W4A4 `-18%–25%` | W6A8 极低；W4A4 低–中 | **理论上端到端收益极大且能根治 32GB 内存紧绷**，但当前暂无 INT4 模型故后置；待下载 `W6A8` 或决定自量化 `MLP W4A4` 时立刻启用。 |
+| **7** | **A4 (E4)** | **15s 时间衰减 Radial Sparse ($O(T\log T)$) + 跨层路由复用** | **后置（仅 15s+）** | `0%` | `155k` 收益有限（`221k+` 划算） | 低–中 | 工程最重，仅在真正打 15s–20s（`221k+`）极限长视频时启动。 |
 
 ---
 
-### Track A1（ROI #1 · 立刻可做）：分层 U 型自适应 $(\tau_\ell, a_\ell)$ 与动态 `token_aug` 裁剪
+### Track A1（已落地 · 二采低成本顺手提速 ~9%）：分层 U 型自适应 $(\tau_\ell, a_\ell)$ 与动态 `token_aug` 裁剪
 
 #### 1) 数学原理与源码推导
 对照本机 [sol_attn.py](file:///D:/comfyui/comfyenv/Lib/site-packages/comfy_kitchen/backends/eager/sol_attn.py#L165-L238) 源码，将序列 $T$ 划分为 $N = \lceil T / B \rceil$ 个块（$B = 64$）。设去中心化后的块均值键为 $\tilde{k}_j = \bar{k}_j - \frac{1}{N}\sum_{r=1}^N \bar{k}_r \in \mathbb{R}^d$，第 $i$ 个查询块的质心为 $\bar{q}_i = \frac{1}{L_i}\sum_{t \in \mathcal{B}_i} q_t$，缩放因子 $s_2 = d^{-1/2}\log_2 e$。
@@ -128,7 +146,7 @@ $$\mathrm{SolAttn}(q_t) = \frac{\sum_{j \in \mathcal{E}_{b(t)}} \sum_{u \in \mat
 
 ---
 
-### Track A2（ROI #1.5 · 源码级重大发现）：`Morton-Before-QKV` × 原生 `sol_attn_chunked` 流式零 QKV 实例化引擎
+### Track A2（已落地 · 1080p 二采 / 15s 显存救命卡）：`Morton-Before-QKV` × 原生 `sol_attn_chunked` 流式零 QKV 实例化引擎
 
 #### 1) 数学等价定理与源码依据
 查看 [chunked_sage.py](file:///d:/comfyui/ComfyUI/custom_nodes/comfyui-h3-seamkit/chunked_sage.py#L493-L517) 当前流程：
@@ -164,7 +182,7 @@ $$\mathrm{RoPE}\!\left(\mathrm{QKNorm}\!\left((P_\phi X)\,W_{QKV}^\top + b_{QKV}
 
 ---
 
-### Track A3（ROI #2 · 同时砍 Attn + MLP 的核弹）：Route 3 背景 Token 压缩 × `Sol-Attn`（严格 $\beta$ 质量守恒）
+### Track A3（ROI #1 · 现有 INT8 下同时砍 Attn + MLP 的核弹）：Route 3 背景 Token 压缩 × `Sol-Attn`（严格 $\beta$ 质量守恒）
 
 #### 1) 完整数学推导与“静止背景精确恒等定理”
 所有算子级优化都无法改变序列长度 $S$；在 15s 1080p 动漫/打斗视频中，约 `45%–65%` 的空间区域为静止/慢变背景。设视频潜空间网格为 $(T_f, H_p, W_p)$：
@@ -216,7 +234,7 @@ $$\mathrm{RoPE}\!\left(\mathrm{QKNorm}\!\left((P_\phi X)\,W_{QKV}^\top + b_{QKV}
 
 ---
 
-### Track A4（ROI #4 · 击穿 15s $O(T^2)$ 墙）：时间衰减 Radial Sparse ($O(T\log T)$) + 跨层路由复用
+### Track A4（后置 · 仅 15s `221k+` 极限长视频）：时间衰减 Radial Sparse ($O(T\log T)$) + 跨层路由复用
 
 #### 1) 数学原理与架构设计
 1. **15s 时空注意力衰减规律**：在 362 帧（约 91 个潜帧、$N = 3456$ 个 64-token 块）中，块 $i$ 位于帧 $t_i$、块 $j$ 位于帧 $t_j$，时间跨度 $\Delta t = |t_i - t_j|$。在无硬切连续镜头下，除条件 `sink` 与局部时间窗 $\Delta t \le W_{\text{loc}}$（如 $\pm 1.5\text{s} \approx \pm 9$ 潜帧）外，远距离帧的注意力能量随 $\Delta t$ 呈幂律/对数衰减。
@@ -240,7 +258,7 @@ $$\mathrm{RoPE}\!\left(\mathrm{QKNorm}\!\left((P_\phi X)\,W_{QKV}^\top + b_{QKV}
 
 ## 3. 非注意力协同爆改（E3 / E5 / E6 数学规格与测试）
 
-### Track E3：DaSiWa `W6A8` / `W4A8` / `SVDQuant W4A4` 分块流式原生接管
+### Track E3（后置 · 待有 W6A8 / INT4 模型或自量化 MLP W4A4 时启用）：DaSiWa `W6A8` / `W4A8` / `SVDQuant W4A4` 分块流式原生接管
 
 #### 1) 源码核查事实与数学兼容性
 核查本机 [w4a8_int8.py](file:///D:/comfyui/comfyenv/Lib/site-packages/comfy_kitchen/tensor/w4a8_int8.py#L1-L11) 与 [chunked_sage.py](file:///d:/comfyui/ComfyUI/custom_nodes/comfyui-h3-seamkit/chunked_sage.py#L1450-L1451)：
@@ -258,7 +276,7 @@ $$\mathrm{RoPE}\!\left(\mathrm{QKNorm}\!\left((P_\phi X)\,W_{QKV}^\top + b_{QKV}
 
 ---
 
-### Track E5：独立 `csrc/` 融合 CUDA 核（零画质损失、零 `comfy_kitchen` 依赖）
+### Track E5（ROI #3 · 基于现有 INT8 全步零损提速）：独立 `csrc/` 融合 CUDA 核（零画质损失、零 `comfy_kitchen` 依赖）
 
 #### E5a：`h3_swiglu_convrot256_int8_quant`（单遍消除 `560 GB/步` MLP 中间读写与 `470 MB` 峰值显存）
 - **数学定义**：给定 `fc1` 输出 $U = [G \;\|\; V] \in \mathbb{R}^{M \times 2K}$（$K = 14{,}336 = 56 \times 256$）：
@@ -276,22 +294,33 @@ $$\mathrm{RoPE}\!\left(\mathrm{QKNorm}\!\left((P_\phi X)\,W_{QKV}^\top + b_{QKV}
   - 断言：`scale` 相对误差 $\le 10^{-3}$，反量化张量 $\cos(\hat{Y}_{\text{cuda}}, \hat{Y}_{\text{ref}}) \ge 0.9999$，99.5% 以上元素 `|q_cuda - q_ref| <= 1`；
   - 在 `[8192, 28672]` BF16 实测延迟，断言总耗时比“Triton SwiGLU + ConvRot Quant 两遍”**快 $\ge 1.8\times$** 且峰值显存减少 `>= 220 MB`。
 
-### Track E6：WDDM 隐式溢出哨兵 + 1-Block (`387 MB`) 极简双缓冲预取
-- **WDDM 哨兵**：每步在 `block 0` 与 `block 25` 抽样 `torch.cuda.memory_reserved()` 与（可选 `pynvml`）实时功耗；当 8GB 卡 reserved 超过 `7.2 GiB` 或计算阶段功耗连续 `< 45W` 时打黄字告警，并在下一步自动提升 `head_chunks += 2` 防止掉入 WDDM 系统内存（21× 掉速陷阱）。
-- **极简 1-Slot 双缓冲**：独立 `copy_stream = torch.cuda.Stream()` + 单槽 `387 MB` 预分配缓冲，计算 `block[i]` 时在 `copy_stream` 异步 `to(device, non_blocking=True)` 预取 `block[i+1]` 的 Pinned INT8/W6A8 权重，用 `cudaEvent` 同步，隐藏 `1.64 s/步` 的 PCIe 拷贝且绝不碰 `aimdo`。
+> **落地状态（2026-11-29，commit `57ba4c9`）**
+> - **已交付**：`csrc/swiglu_convrot_cuda.cu`（一行一 CTA，整行旋转结果驻 57 KB 动态 SMEM，全程仅 6 次 `__syncthreads`）、`seamkit_ext/swiglu_convrot_ops.py`（nvcc 13.2 独立 ctypes DLL，按源码 SHA + SM 架构缓存，PyTorch eager 参考兜底）、`tests/test_track_e5_swiglu_convrot.py`（6/6）。
+> - **实测**（`M=8192, K=14336`）：两遍 `107.88 ms / 2576 MiB` → 融合 `7.86 ms / 560 MiB`，即 **`13.73×`、`−2016 MiB`**；数值 `cos 0.9999999`、`scale` 相对误差 `2.3e-7`、`|Δq| ≤ 1` 占 `100%`。
+> - **未接入 `chunked_sage.py`**，原因不是性能而是 **LoRA 域**：出货 workflow 为 `bf16_lora=200/200`，每个 `fc2` 都带 BF16 LoRA 旁路，旁路需要 `F.linear(act_c, A)` 的**未量化**激活；融合核只产出 `(xq, s)`，直接替换会把 INT8 量化噪声灌进 LoRA 分支（画质风险，且无法用单测兜住）。
+> - **前置条件**：把 `fc2` 的 LoRA 也旋转进 ConvRot 域（`A_rot = A@H` → `rot_int8_lora_down(xq, s, A_rot)`），需扩展 `_optimize_lora_entries_for_mode` 的 `allow_rot256` 覆盖 `fc2`。这是独立可测改动，落地后 E5a 才能真省时间（当前 `input_act="swiglu"` 在 `m_seg` 大时因 `_convrot_fused_shared_memory_bytes` 超限退回两遍，约 `470 MB/chunk` 额外读写）。
+> - **对现有 INT8 主链路零影响**：未接入即零行为变化，回归 A1 16/16、A2 14/14、E6 13/13、legacy 9/9，`exact` 仍 `100.00%` 逐位一致。
+
+### Track E6（ROI #2 · 二采防炸机底盘）：WDDM / 系统 RAM / AIMDO 生存护栏 + 1-Block (`387 MB`) 极简双缓冲预取
+- **系统 RAM + AIMDO VBAR 预检与释放（针对 32GB 机二采首步 `malloc_graph` 失败）**：
+  - 进入高分辨率二采（`S >= 65536`）前，显式执行 `gc.collect()` + `torch.cuda.empty_cache()`，并通过 `ctypes.windll.kernel32.GlobalMemoryStatusEx` 读取宿主机可用物理内存 `avail_ram_gb`；
+  - 若 `avail_ram_gb < 6.0 GiB`，打印清晰黄字预警（提示关闭高内存后台进程）并自动将 `head_chunks` 向上保守退避一档（同时强制 `out_proj=streaming`），显著降低 VBAR / 大块连续显存映射失败概率。
+- **WDDM 隐式溢出哨兵**：每步在 `block 0` 与 `block 25` 抽样 `torch.cuda.memory_reserved()` 与（可选 `pynvml`）实时功耗；当 8GB 卡 reserved 超过 `7.2 GiB` 或计算阶段功耗连续 `< 45W` 时打黄字告警，并在下一步自动提升 `head_chunks += 2` 防止掉入 WDDM 系统内存（21× 掉速陷阱）。
+- **极简 1-Slot 双缓冲预取**：独立 `copy_stream = torch.cuda.Stream()` + 单槽 `387 MB` 预分配缓冲，计算 `block[i]` 时在 `copy_stream` 异步 `to(device, non_blocking=True)` 预取 `block[i+1]` 的 Pinned INT8 权重，用 `cudaEvent` 同步，隐藏 `1.64 s/步` 的 PCIe 拷贝且绝不碰 `aimdo` 内部状态。
 
 ---
 
-## 4. 给 DeepSeek 执行层的分阶段交付计划（照单逐 Sprint 施工）
+## 4. 给 DeepSeek 执行层的分阶段交付计划（2026-11-29 实测重排 · 现有 INT8 优先）
 
 > **执行规范**：每个 Sprint 必须包含 **代码实现 + 对应 `tests/test_track_*.py` 全绿通过 + 默认可开关回退**，严禁跨 Sprint 堆大改动，严禁修改 `site-packages/comfy_kitchen` 或向 base Python 环境安装包（使用 `D:\comfyui\comfyenv\python.exe` 运行测试）。
 
-| Sprint | 交付目标 | 新建 / 修改文件 | 开关控制 | 一键验收命令（Git Bash） | 硬验收红线 |
-|---|---|---|---|---|---|
-| **Sprint 1** | **外接开关框架 + Track A1（U 型自适应 $\tau_\ell / a_\ell$）** | 新建 `seamkit_ext/__init__.py`、`seamkit_ext/capability.py`、`seamkit_ext/sol_schedule.py`；修改 `chunked_sage.py` | 节点 `seamkit_accel_profile` + `sol_layer_schedule`；`H3_SEAMKIT_PATCH=0` 总闸 | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_a1_sol_schedule.py route3/tests/test_chunked_sage.py` | 旧测试 9/9 全绿；A1 单测全绿；`off` 模式与改动前逐比特一致；中层 `Sol-Attn` 降时 $\ge 20\%$ |
-| **Sprint 2** | **Track A2（`Morton-Before-QKV` × `sol_attn_chunked` 流式引擎）** | 新建 `seamkit_ext/sol_streaming.py`；接入 `chunked_sage.py` | `seamkit_accel_profile in ("fast","extreme")` 且探针自动放行 | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_a2_sol_streaming.py` | 与原路径 $\cos \ge 0.9985$；Step-2 `qkv_chunks` 单遍计数 `== 1`；峰值显存降 $\ge 35\%$ |
-| **Sprint 3** | **Track E3（W6A8/W4A8/W4A4 分块 + 旋转 LoRA）+ Track E5a（`SwiGLU+ConvRot256+INT8` 独立 DLL）** | 新建 `csrc/swiglu_convrot_cuda.cu`、`seamkit_ext/swiglu_convrot_ops.py`、`seamkit_ext/quant_layout_bridge.py`；接入 `chunked_sage.py` | 独立子开关 + 自动探针回退 | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_e3_quant_layouts.py tests/test_track_e5_swiglu_convrot.py` | E5a 核 $\cos \ge 0.9999$ 且提速 $\ge 1.8\times$；W6A8 分块与整块误差 $\le 10^{-2}$ |
-| **Sprint 4** | **Track A3（Route 3 $\beta$ 守恒 × Sol-Attn）+ Track A4（Radial $O(T\log T)$）+ Track E6（哨兵/预取）** | 新建 `seamkit_ext/route3_sol_bridge.py`、`seamkit_ext/radial_sparse_attn.py`、`seamkit_ext/wddm_guard.py` | 仅 `extreme` 档默认启用，支持单开关独立启停 | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_a3_route3_sol.py tests/test_track_a4_radial_sparse.py` | 静止背景恒等定理 $\cos \ge 0.9999$；硬切断链 100% 命中；15s 单步综合提速 $\ge 1.7\times$ |
+| Sprint | 状态 | 交付目标 | 新建 / 修改文件 | 开关控制 | 一键验收命令（Git Bash） | 硬验收红线 |
+|---|---|---|---|---|---|---|
+| **Sprint 1** | **✅ 已完成 (`1e1cb67`)** | 外接开关框架 + Track A1（非负 U 型 $\tau_\ell / a_\ell$） | `seamkit_ext/{__init__,capability,sol_schedule}.py`；`chunked_sage.py` | `seamkit_accel_profile` + `sol_layer_schedule`；`H3_SEAMKIT_PATCH=0` | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_a1_sol_schedule.py route3/tests/test_chunked_sage.py` | 14/14 + 9/9 全绿；`off` 逐比特一致（定位修正为二采 ~9% 收益） |
+| **Sprint 2** | **✅ 已完成 (`1e1cb67`)** | Track A2（`Morton-Before-QKV` × `sol_attn_chunked` 流式 + 65k 门控） | `seamkit_ext/sol_streaming.py`；`chunked_sage.py` | `fast`/`extreme` 且 `S >= 65536` 自动启用 | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_a2_sol_streaming.py` | 14/14 全绿；`cos >= 0.9999`；CFG 双槽缓存命中；155k 二采显存大幅下降 |
+| **Sprint 3（已交付 `57ba4c9`）** | **✅ E6 + E5a 组件已完成；E5a 待 fc2 旋转域 LoRA 后接入** | **Track E6（WDDM / 32GB RAM / AIMDO 护栏 + 1-Block 预取）+ Track E5a（`SwiGLU+ConvRot256+INT8` 独立 DLL）** | 新建 `seamkit_ext/wddm_guard.py`、`csrc/swiglu_convrot_cuda.cu`、`seamkit_ext/swiglu_convrot_ops.py`；接入 `chunked_sage.py` | 独立子开关 + 自动探针回退（零画质损失，全步默认受益） | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_e5_swiglu_convrot.py tests/test_track_e6_wddm_guard.py` | E6 13/13、E5a 6/6 全绿；E5a 实测 `13.73×` / `−2016 MiB`；**E5a 未接入见 §3 Track E5 落地状态** |
+| **Sprint 4（现有 INT8 最大提速核弹）** | **⬜ 待施工** | **Track A3（Route 3 $\beta$ 质量守恒背景压缩 × `Sol-Attn`）** | 新建 `seamkit_ext/route3_sol_bridge.py`、`seamkit_ext/mass_sol_attn.py`（复用 `route3/`）；接入 `chunked_sage.py` | `route3_bg_stride`（默认关闭，二采/低 sigma 启用） | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_a3_route3_sol.py` | 静止背景恒等定理 `cos >= 0.9999`；硬切断链 100% 命中；二采 `155k` 端到端提速 `>= 1.6×` 且激活显存降 `>= 35%` |
+| **Sprint 5（后置 · 按需触发）** | **⏸ 待有模型/15s+ 再做** | **Track E3（W6A8 / W4A8 / SVDQuant W4A4 接管）+ Track A4（15s 221k+ Radial Sparse）** | `seamkit_ext/quant_layout_bridge.py`、`seamkit_ext/radial_sparse_attn.py` | 仅当手头有 W6A8/W4A4 权重或跑 15s–20s 极限长视频时启用 | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_e3_quant_layouts.py tests/test_track_a4_radial_sparse.py` | E3 分块误差 `<= 1e-2`；A4 仅在 `T >= 131072` 明显收益时启用 |
 
 ---
 
