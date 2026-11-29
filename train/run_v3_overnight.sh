@@ -13,7 +13,7 @@
 #
 # 常用环境变量覆盖：
 #   V3_HARD_STOP_MIN=400      全局硬停止（分钟，默认 6h40m）
-#   V3_TEACHER_BUDGET_MIN=140 教师阶段预算（含首条测速）
+#   V3_TEACHER_BUDGET_MIN=160 教师阶段预算（含首条测速）
 #   V3_TRAIN_FRAMES=22,39,73  训练帧桶（73f OOM 时自动回落 22,39）
 #   V3_TRAIN_STEPS=1100       目标总步数（跨夜接力递增）
 #   V3_SKIP_CLEAN=1 / V3_SKIP_BENCH=1 / V3_SKIP_TEACHER=1
@@ -43,7 +43,7 @@ export HF_HOME="${HF_HOME:-/tmp/v3_hf_cache}"
 export PYTHONUNBUFFERED=1
 
 HARD_STOP_MIN="${V3_HARD_STOP_MIN:-400}"
-TEACHER_BUDGET_MIN="${V3_TEACHER_BUDGET_MIN:-140}"
+TEACHER_BUDGET_MIN="${V3_TEACHER_BUDGET_MIN:-160}"
 TRAIN_FRAMES="${V3_TRAIN_FRAMES:-22,39,73}"
 TRAIN_TARGET_STEPS="${V3_TRAIN_STEPS:-1100}"
 TRAIN_LR="${V3_TRAIN_LR:-8e-5}"
@@ -221,6 +221,52 @@ def cmd_extract_veo(tar_path, input_dir):
     n = len(list((dst / "veo_cast").glob("*.png")))
     _log(f"veo_cast extracted png={n} -> {dst / 'veo_cast'}")
     return 0 if n >= 24 else 5
+
+
+def cmd_restore_legacy(out_dir):
+    """拉取并解压历史教师（teacher_cache_v1 9 个分片 + sakuga_v3_all）。"""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    work = Path("/tmp/v3_legacy_dl")
+    work.mkdir(parents=True, exist_ok=True)
+    files = [f"teacher_cache_v1/shards/shard_{i:03d}.tar.zst" for i in range(9)]
+    files.append("teacher_cache_v3_action/sakuga_v3_all.tar.zst")
+    for remote in files:
+        dest = work / Path(remote).name
+        if not dest.is_file() or dest.stat().st_size == 0:
+            try:
+                _download(remote, dest)
+            except Exception as exc:
+                _log(f"legacy download fail {remote}: {exc}")
+                continue
+        try:
+            import zstandard
+            with dest.open("rb") as raw, zstandard.ZstdDecompressor().stream_reader(raw) as reader:
+                with tarfile.open(fileobj=reader, mode="r|") as tf:
+                    for member in tf:
+                        if not member.isfile() or not member.name.endswith(".pt"):
+                            continue
+                        target = out / Path(member.name).name
+                        if target.is_file():
+                            continue
+                        fh = tf.extractfile(member)
+                        if fh is None:
+                            continue
+                        tmp = target.with_suffix(".pt.tmp")
+                        with tmp.open("wb") as wh:
+                            shutil.copyfileobj(fh, wh, length=1 << 20)
+                        tmp.replace(target)
+            _log(f"legacy extracted {dest.name} n={len(list(out.glob('*.pt')))}")
+        except Exception as exc:
+            _log(f"legacy extract fail {dest.name}: {exc}")
+        finally:
+            try:
+                dest.unlink()
+            except Exception:
+                pass
+    n = len(list(out.glob("*.pt")))
+    _log(f"legacy done n={n}")
+    return 0 if n >= 80 else 6
 
 
 def cmd_sync_teachers(cache, state):
@@ -451,13 +497,15 @@ def cmd_milestone(run_dir, export_dir, state):
 
 def main():
     if len(sys.argv) < 2:
-        print("usage: v3_ms.py <dl|extract-veo|sync-teachers|upload-shards|upload|status|milestone> ...")
+        print("usage: v3_ms.py <dl|extract-veo|restore-legacy|sync-teachers|upload-shards|upload|status|milestone> ...")
         return 2
     cmd = sys.argv[1]
     if cmd == "dl":
         return cmd_dl(sys.argv[2], sys.argv[3])
     if cmd == "extract-veo":
         return cmd_extract_veo(sys.argv[2], sys.argv[3])
+    if cmd == "restore-legacy":
+        return cmd_restore_legacy(sys.argv[2])
     if cmd == "sync-teachers":
         return cmd_sync_teachers(sys.argv[2], sys.argv[3])
     if cmd == "upload-shards":
@@ -788,17 +836,23 @@ if [ "${TEACHER_ENABLED}" = "1" ]; then
       --limit 1 --best-of-k 1 --budget-min 25 >>"${TEACHER_LOG}" 2>&1
     PROBE_RC=$?
     P_OK=0
-    P_MIN=9999
-    read -r P_OK P_MIN < <(python3 - "${TEACHER_RAW}/teacher_summary.json" <<'PY'
+    P_MIN=0
+    PROBE_VALS="/tmp/v3_probe_vals.txt"
+    rm -f "${PROBE_VALS}"
+    python3 - "${TEACHER_RAW}/teacher_summary.json" >"${PROBE_VALS}" 2>/dev/null <<'PY'
 import json, sys
 try:
     d = json.load(open(sys.argv[1], encoding="utf-8"))
 except Exception:
-    d = {}
-print(int(d.get("ok") or 0), float(d.get("elapsed_min") or 9999))
+    print("0 0.0")
+else:
+    print(int(d.get("ok") or 0), float(d.get("elapsed_min") or 0.0))
 PY
-)
+    if [ -s "${PROBE_VALS}" ]; then
+      read -r P_OK P_MIN < "${PROBE_VALS}" || true
+    fi
     P_MIN_I=${P_MIN%.*}
+    case "${P_MIN_I}" in ''|*[!0-9]*) P_MIN_I=0 ;; esac
     [ "${PROBE_RC}" -ne 0 ] && P_MIN_I=25
     K=1   # 锁死单次生成：不做 best-of-K 重抽
     if [ "${PROBE_RC}" -ne 0 ]; then
@@ -851,6 +905,30 @@ fi
 log "=== STAGE 3: 208 层 v3.0 训练 ==="
 mkdir -p "${TRAIN_CACHE}" "${RUN_DIR}/steps" "${RUN_DIR}/resume" "${RUN_DIR}/logs" "${EXPORT_DIR}"
 
+# 历史教师缓存自动补齐（新实例 /tmp 清空会让旧软链失效）
+LEGACY_CACHE="/tmp/v3_legacy_cache"
+HIST_CACHE="${WORK_DIR}/teacher_cache"
+ensure_legacy_cache() {
+  mkdir -p "${LEGACY_CACHE}"
+  local n
+  n=$(ls -1 "${LEGACY_CACHE}"/*.pt 2>/dev/null | wc -l | tr -d ' ')
+  if [ "${n}" -ge 80 ]; then
+    log "[legacy] cache ok n=${n}"
+    return 0
+  fi
+  log "[legacy] 历史教师不足（n=${n}），从魔搭拉取 teacher_cache_v1 + sakuga"
+  python3 "${HELPER}" restore-legacy "${LEGACY_CACHE}" >>"${MAIN_LOG}" 2>&1 || true
+  n=$(ls -1 "${LEGACY_CACHE}"/*.pt 2>/dev/null | wc -l | tr -d ' ')
+  log "[legacy] restored n=${n}"
+  [ "${n}" -ge 80 ]
+}
+if [ -L "${HIST_CACHE}" ] || [ ! -e "${HIST_CACHE}" ]; then
+  ensure_legacy_cache || log "[WARN] 历史教师自动补齐未达标"
+  ln -sfn "${LEGACY_CACHE}" "${HIST_CACHE}" 2>/dev/null || true
+else
+  log "[legacy] 使用现有真实目录 ${HIST_CACHE}"
+fi
+
 # 组装训练池：历史 87 条 + 新 veo 教师
 for f in "${TEACHER_CACHE_NEW}"/v3veo_*.pt; do
   [ -e "$f" ] || continue
@@ -863,7 +941,7 @@ for f in "${WORK_DIR}/teacher_cache"/*.pt; do
 done
 POOL_N=$(ls "${TRAIN_CACHE}"/*.pt 2>/dev/null | wc -l | tr -d ' ')
 log "[train] pool=${POOL_N} pt  (veo_new=${VEO_NEW:-0})"
-[ "${POOL_N}" -ge 4 ] || fatal "训练池样本不足（${POOL_N}）"
+[ "${POOL_N}" -ge 80 ] || fatal "训练池样本不足（${POOL_N} < 80），历史教师未补齐"
 
 # 热启动优先级：V3_INIT_LORA > 魔搭最新完整 v3.0 权重（v3_208L_latest_full）> Day2 step_000140 > v2 final
 choose_init() {
