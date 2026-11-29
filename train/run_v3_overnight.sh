@@ -776,12 +776,12 @@ if [ "${TEACHER_ENABLED}" = "1" ]; then
 
     TEACHER_ARGS=(--prompts "${CODE_DIR}/train/prompts_v3_veo_240.jsonl"
       --out "${TEACHER_RAW}" --cache "${TEACHER_CACHE_NEW}"
-      --shard-size 1 --timeout 2400 --steps 28 --cfg 5.5
+      --shard-size 1 --timeout 2400 --steps 24 --cfg 5.5
       --zup-mode "${ZUP_MODE}" --zup-tmp-dir "${ZUP_TMP}"
-      --min-motion-lapvar 75.0 --max-qa-retries 2
+      --min-motion-lapvar 0 --max-qa-retries 0
       --clip "${CLIP_NAME}" --api http://127.0.0.1:8188 --comfy "${COMFY_DIR}" --repo "")
 
-    # 首条测速，自动定 best-of-K
+    # 首条测速（仅用于预算估算）；K 固定为 1，杜绝重抽放大耗时
     rm -f "${TEACHER_RAW}/teacher_summary.json"
     log "[stage2] 首条测速（best-of-1，硬上限 25m）"
     timeout -s TERM 1500 python3 "${CODE_DIR}/train/run_teacher.py" "${TEACHER_ARGS[@]}" \
@@ -800,12 +800,7 @@ PY
 )
     P_MIN_I=${P_MIN%.*}
     [ "${PROBE_RC}" -ne 0 ] && P_MIN_I=25
-    K=1
-    if [ "${PROBE_RC}" -eq 0 ] && [ "${P_OK:-0}" -ge 1 ] && [ "${P_MIN_I:-9999}" -le 13 ]; then
-      K=2
-    elif [ "${PROBE_RC}" -eq 0 ] && [ "${P_OK:-0}" -eq 0 ] && [ "${P_MIN_I:-9999}" -le 1 ]; then
-      K=2   # 首条已在 cache 中，说明链路可用，直接按质量优先
-    fi
+    K=1   # 锁死单次生成：不做 best-of-K 重抽
     if [ "${PROBE_RC}" -ne 0 ]; then
       curl -fsS -X POST --max-time 10 http://127.0.0.1:8188/interrupt >/dev/null 2>&1 || true
     fi
@@ -870,23 +865,23 @@ POOL_N=$(ls "${TRAIN_CACHE}"/*.pt 2>/dev/null | wc -l | tr -d ' ')
 log "[train] pool=${POOL_N} pt  (veo_new=${VEO_NEW:-0})"
 [ "${POOL_N}" -ge 4 ] || fatal "训练池样本不足（${POOL_N}）"
 
-# 热启动优先级：V3_INIT_LORA > Day2 step_000140（/tmp 归档 / NAS / 魔搭）> v2 final
+# 热启动优先级：V3_INIT_LORA > 魔搭最新完整 v3.0 权重（v3_208L_latest_full）> Day2 step_000140 > v2 final
 choose_init() {
   local c
   INIT_LORA=""
   if [ -n "${V3_INIT_LORA:-}" ]; then INIT_LORA="${V3_INIT_LORA}"; return; fi
-  for c in "/tmp/v3_old_run_archive/steps/step_000140.safetensors" \
-           "${WORK_DIR}/lora_run_v3/steps/step_000140.safetensors"; do
-    if [ -s "$c" ]; then INIT_LORA="$c"; return; fi
-  done
-  if [ ! -s "/tmp/v3_assets/step_000140.safetensors" ]; then
-    log "[train] 本地无 step_000140，先尝试魔搭最新完整 v3.0 权重"
+  if [ ! -s "/tmp/v3_assets/v3_208L_latest_full.safetensors" ]; then
+    log "[train] 先尝试魔搭最新完整 v3.0 权重（优先于 Day2 step_000140）"
     ms dl "candidates_v3/v3_208L_latest_full.safetensors" "/tmp/v3_assets/v3_208L_latest_full.safetensors" >>"${MAIN_LOG}" 2>&1 || true
   fi
   if [ -s "/tmp/v3_assets/v3_208L_latest_full.safetensors" ]; then
     INIT_LORA="/tmp/v3_assets/v3_208L_latest_full.safetensors"
     return
   fi
+  for c in "/tmp/v3_old_run_archive/steps/step_000140.safetensors" \
+           "${WORK_DIR}/lora_run_v3/steps/step_000140.safetensors"; do
+    if [ -s "$c" ]; then INIT_LORA="$c"; return; fi
+  done
   if [ ! -s "/tmp/v3_assets/step_000140.safetensors" ]; then
     log "[train] 无最新完整权重，回退魔搭 candidates_v3/step_000140.safetensors"
     ms dl "candidates_v3/step_000140.safetensors" "/tmp/v3_assets/step_000140.safetensors" >>"${MAIN_LOG}" 2>&1 || true
@@ -925,7 +920,7 @@ TRAIN_CMD=(python3 "${CODE_DIR}/train/train_h3_lora.py"
   --vel-t-weight 0.20 --orth-weight 0.02 --ema-decay 0.995
   --lf-base-anchor --lf-kernel 5 --motion-gate-tau 0.75 --grad-xy-weight 0.15
   --action-boost 3.0 --optim adamw --lr "${TRAIN_LR}" --grad-clamp 10
-  --save-every 50 --log-every 5
+  --save-every 25 --log-every 5
   --attn-backend "${ATTN_BACKEND}" --block-size 64
   --auto-resume)
 [ -s "${INIT_LORA}" ] && TRAIN_CMD+=(--init-lora "${INIT_LORA}")
@@ -987,7 +982,7 @@ python3 "${HELPER}" milestone "${RUN_DIR}" "${EXPORT_DIR}" /tmp/v3_milestones_do
 
 LATEST_STEP=$(ls -1 "${RUN_DIR}"/steps/step_*.safetensors 2>/dev/null | grep -v _ema | sort | tail -1)
 if [ -z "${LATEST_STEP}" ] || [ ! -s "${LATEST_STEP}" ]; then
-  log "[FAIL] 未找到有效 step 权重（训练未到首个 save-every=50 或启动失败）"
+  log "[FAIL] 未找到有效 step 权重（训练未到首个 save-every=25 或启动失败）"
   ms_status failed "no checkpoint"
   {
     echo "FINISHED_AT=$(date -Iseconds)"
