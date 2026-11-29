@@ -1,0 +1,658 @@
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Track A2 acceptance: `Morton-Before-QKV` x native `sol_attn_chunked`.
+
+Roadmap reference: docs/V3_EXTREME_8GB_EXPLORATION_ROADMAP.md §2 "Track A2".
+
+Part 1 (CPU) — probes, cache lifecycle, row-perm construction.
+Part 2 (CUDA) — the math:
+  * permutation-exchange theorem: `RoPE(QKNorm(P_φ X W + b), P_φ Θ)` == `P_φ RoPE(...)`
+    asserted per-element against the gather-then-project path;
+  * streaming == stock at `T=16,384 / g=8` with a real 2d-frame Morton permutation
+    (`cos >= 0.9985`, `rel_l2 <= 0.03`), and neither is worse than dense;
+  * step 2 with cached `(kmean, vscale)` runs **one** producer pass (`pass_count == 1`);
+  * peak allocated VRAM drops `>= 35%` versus materialising Q/K/V.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import time
+
+import torch
+
+try:
+    import pytest
+except ImportError:  # pragma: no cover - ComfyUI env ships without pytest
+
+    class _SkipTest(Exception):
+        pass
+
+    class _Mark:
+        @staticmethod
+        def skipif(*_a, **_k):
+            return lambda f: f
+
+        @staticmethod
+        def parametrize(*_a, **_k):
+            return lambda f: f
+
+    class _PytestStub:
+        mark = _Mark()
+
+        @staticmethod
+        def skip(reason=""):
+            raise _SkipTest(reason)
+
+        @staticmethod
+        def approx(value, rel=1e-6, abs=1e-12):
+            return value
+
+    pytest = _PytestStub()
+
+COMFY_ROOT = r"D:\comfyui\ComfyUI"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _p in (COMFY_ROOT, os.path.dirname(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+_PKG_NAME = os.path.basename(REPO_ROOT).replace("-", "_")
+
+
+def _load_chunked_sage():
+    cached = sys.modules.get(f"{_PKG_NAME}.chunked_sage")
+    if cached is not None:
+        return cached
+    if _PKG_NAME not in sys.modules:
+        spec_pkg = importlib.util.spec_from_file_location(
+            _PKG_NAME,
+            os.path.join(REPO_ROOT, "__init__.py"),
+            submodule_search_locations=[REPO_ROOT],
+        )
+        sys.modules[_PKG_NAME] = importlib.util.module_from_spec(spec_pkg)
+    spec_cs = importlib.util.spec_from_file_location(
+        f"{_PKG_NAME}.chunked_sage", os.path.join(REPO_ROOT, "chunked_sage.py")
+    )
+    mod = importlib.util.module_from_spec(spec_cs)
+    sys.modules[f"{_PKG_NAME}.chunked_sage"] = mod
+    spec_cs.loader.exec_module(mod)
+    return mod
+
+
+cs = _load_chunked_sage()
+stream_mod = sys.modules.get(f"{_PKG_NAME}.seamkit_ext.sol_streaming")
+if stream_mod is None:  # flat-import fallback
+    import importlib
+
+    if REPO_ROOT not in sys.path:
+        sys.path.insert(0, REPO_ROOT)
+    stream_mod = importlib.import_module("seamkit_ext.sol_streaming")
+
+F = torch.nn.functional
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def _require_cuda():
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    if not stream_mod.probe_sol_chunked_support():
+        pytest.skip(f"sol_attn_chunked unusable: {stream_mod.probe_sol_chunked_support().reason}")
+
+
+def _correlated_input(t: int, dim_in: int, rank: int, seed: int) -> torch.Tensor:
+    """Low-rank, temporally correlated rows — closer to DiT features than iid noise.
+
+    With iid noise the sparse approximation itself collapses (cos vs dense ~0.73), routing
+    decisions diverge between the two kernels, and the mutual-cos test measures noise
+    instead of the streaming engine. Correlation is what makes the comparison meaningful.
+    """
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(seed)
+    basis = torch.randn(rank, dim_in, device=dev, generator=gen) * 0.5
+    mix = torch.randn(t, rank, device=dev, generator=gen)
+    mix = torch.cumsum(mix, 0)
+    mix = mix - mix.mean(0, keepdim=True)
+    mix = mix / mix.std().clamp_min(1e-6)
+    mix = mix + 0.6 * torch.randn(t, rank, device=dev, generator=gen)
+    return (mix @ basis).bfloat16().contiguous()
+
+
+def _rope_table(t: int, seed: int, dim: int = 128) -> torch.Tensor:
+    from comfy.ldm.minimax.model import rope_rotation_table
+
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    angles = torch.randn(t, dim * 3 // 4, device="cuda", generator=gen) * 0.3
+    return rope_rotation_table(angles, torch.bfloat16)
+
+
+def _morton(t: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Real 2d-frame Shifted-Morton permutation for a `T = frames*32*32` grid."""
+    frames = max(1, t // 1024)
+    assert frames * 1024 == t, f"T={t} is not a multiple of 1024"
+    perm, inv, _ = cs._morton_perm_aligned((frames, 32, 32), 0, device)
+    return perm, inv
+
+
+def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
+    return F.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
+
+
+def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
+    return ((a.float() - b.float()).norm() / a.float().norm()).item()
+
+
+# ---------------------------------------------------------------------------
+# Part 1 — CPU
+# ---------------------------------------------------------------------------
+
+def test_probe_sol_chunked_support():
+    sup = stream_mod.probe_sol_chunked_support(refresh=True)
+    assert isinstance(sup.as_dict(), dict)
+    if not torch.cuda.is_available():
+        assert not sup
+    else:
+        assert bool(sup) == sup.ok
+        if sup.ok:
+            assert sup.status == "ok" and sup.sm_major >= 8
+        else:
+            assert sup.reason, "a failed probe must explain itself"
+
+
+def test_stats_cache_lifecycle():
+    cache = stream_mod.StreamStatsCache()
+    sig = stream_mod.stats_signature(16384, 128, 16384, "cuda:0")
+
+    assert cache.sync(sig, 0.9) is True  # first sync always (re)initialises
+    cache.put((0, 0, 8), torch.zeros(8, 128), torch.ones(8, 128))
+    assert len(cache) == 1 and cache.resets == 1
+
+    # Same layout, sigma decreasing -> keep (this is the normal denoise direction)
+    assert cache.sync(sig, 0.8) is False
+    assert cache.get((0, 0, 8)) is not None and cache.hits == 1
+
+    # Sigma climbing again -> new pass / restart, scales must not leak
+    assert cache.sync(sig, 0.95) is True
+    assert len(cache) == 0
+
+    cache.put((0, 0, 8), torch.zeros(8, 128), torch.ones(8, 128))
+    # Resolution change -> clear
+    assert cache.sync(stream_mod.stats_signature(8192, 0, 8192, "cuda:0"), 0.5) is True
+    assert len(cache) == 0
+    assert cache.get((0, 0, 8)) is None and cache.misses >= 1
+
+
+def test_row_perm_is_identity_outside_video_span():
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    t, va, vb = 1024, 128, 1024
+    n_vid = vb - va
+    perm = torch.randperm(n_vid, device=dev)
+    ctx = {"shift_va": va, "shift_vb": vb}
+    rows = cs._a2_row_perm(ctx, 1, perm, va, vb, t)
+
+    assert rows.shape == (t,)
+    assert torch.equal(rows[:va], torch.arange(va, device=dev)), "prefix rows must stay put"
+    assert torch.equal(rows[va:], perm + va), "video rows must follow P_phi"
+    assert rows.dtype == torch.int64
+    assert sorted(rows.tolist()) == list(range(t)), "must remain a permutation"
+    # cached
+    assert cs._a2_row_perm(ctx, 1, perm, va, vb, t) is rows
+
+
+def test_a2_gating_helpers():
+    assert cs._a2_enabled(None) is False
+    assert cs._a2_enabled({}) is False
+    assert cs._a2_enabled({"streaming": True}) is True
+    # `sol_attn_chunked` fuses RoPE, so a missing table must not enable A2
+    assert cs._a2_ready({"streaming": True}, None) is False
+    assert cs._a2_ready({"streaming": True}, torch.zeros(1, 4, 1, 48, 2, 2)) is True
+    assert cs._a2_ready({"streaming": False}, torch.zeros(1, 4, 1, 48, 2, 2)) is False
+
+
+def test_sol_ctx_carries_streaming_state():
+    if not cs._sol_attn_available:
+        pytest.skip("comfy_kitchen.sol_attn unavailable")
+    from comfy.ldm.minimax.model import PackedLayout
+
+    layout = PackedLayout(text_len=64, latent_t=4, latent_h=8, latent_w=8, audio_t=16)
+    cache = stream_mod.StreamStatsCache()
+    cfg = {
+        "attention_mode": "sol_attn_sparse",
+        "sol_tau": 1.3,
+        "sol_token_aug": 64,
+        "sol_topk_ratio": 0.0,
+        "sol_sink_mode": "exact_kv_and_rows",
+        "sol_min_tokens": 0,
+        "sol_dense_blocks_set": frozenset(),
+        "sol_max_sigma": 1.0,
+        "sol_min_sigma": 0.0,
+        "sol_streaming": True,
+        "sol_stream_stats": cache,
+    }
+    ctx, _ = cs._build_sol_context(layout, layout.seq_len, cfg, {"sigmas": torch.tensor([0.6])})
+    assert ctx["streaming"] is True
+    assert ctx["stream_stats"] is cache
+    assert ctx["stream_chunk_tokens"] == stream_mod.DEFAULT_CHUNK_TOKENS
+    assert cache.resets == 1, "one sync per step"
+
+    ctx_off, _ = cs._build_sol_context(
+        layout, layout.seq_len, dict(cfg, sol_streaming=False), {"sigmas": torch.tensor([0.6])}
+    )
+    assert ctx_off["streaming"] is False
+
+
+def test_vram_plan_shrinks_under_streaming():
+    """A2 must lower the modelled attention peak, and only there."""
+    base_attn, base_mlp = cs._estimate_block_peak_bytes(
+        130944, 5376, 56, 128, 14336, 14, 16384, "streaming", True, 64, 2, 0, False
+    )
+    str_attn, str_mlp = cs._estimate_block_peak_bytes(
+        130944, 5376, 56, 128, 14336, 14, 16384, "streaming", True, 64, 2, 0, True, 4096
+    )
+    assert str_attn < base_attn, "streaming estimate must be lower"
+    assert str_mlp == base_mlp, "MLP estimate must not move"
+    # q,k,v are 3 x [S, g, 128] bf16 = 3 x 0.44 GiB at this shape; a 4096 chunk is 3 x 0.05 GiB
+    saved_gib = (base_attn - str_attn) / 1024 ** 3
+    assert saved_gib > 1.2, f"expected >1.2 GiB modelled saving, got {saved_gib:.2f}"
+
+
+# ---------------------------------------------------------------------------
+# Part 2 — CUDA math
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_permutation_exchange_is_exact():
+    """`RoPE(QKNorm(X[P] W + b), Θ[P])` == `P · RoPE(QKNorm(X W + b), Θ)` elementwise."""
+    _require_cuda()
+    dev = torch.device("cuda")
+    t, g, dim, dim_in = 4096, 4, 128, 256
+    import comfy_kitchen as ck
+
+    x = _correlated_input(t, dim_in, 32, seed=11)
+    gen = torch.Generator(device=dev).manual_seed(12)
+    w = torch.randn(3 * g * dim, dim_in, device=dev, generator=gen, dtype=torch.bfloat16) * 0.05
+    qw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    kw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    rope = _rope_table(t, seed=13)
+
+    perm = torch.randperm(t, device=dev)
+    qkv = x @ w.t()
+    q, k, _ = qkv.split(g * dim, dim=-1)
+    q = q.view(1, t, g, dim).contiguous()
+    k = k.view(1, t, g, dim).contiguous()
+    ck.rms_rope_split_half_(q, k, rope, qw, kw, epsilon=1e-5, rot_dim=96)
+    q_a = q[0].index_select(0, perm).unsqueeze(0).contiguous()
+    k_a = k[0].index_select(0, perm).unsqueeze(0).contiguous()
+
+    xp = x.index_select(0, perm)
+    rope_p = stream_mod._gather_rope_rows(rope, perm, t)
+    q_b = (xp @ w[: g * dim].t()).view(1, t, g, dim).contiguous()
+    k_b = (xp @ w[g * dim : 2 * g * dim].t()).view(1, t, g, dim).contiguous()
+    ck.rms_rope_split_half_(q_b, k_b, rope_p, qw, kw, epsilon=1e-5, rot_dim=96)
+
+    for name, a, b in (("q", q_a, q_b), ("k", k_a, k_b)):
+        max_abs = (a.float() - b.float()).abs().max().item()
+        assert _cos(a, b) >= 0.99999, f"{name}: permutation exchange diverged (cos={_cos(a, b)})"
+        assert max_abs <= 1e-3, f"{name}: max_abs={max_abs} > 1e-3"
+        print(f"\n[Track A2] exchange {name}: max_abs={max_abs:.2e} cos={_cos(a, b):.7f}")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_streaming_matches_full_path():
+    """The roadmap red line: cos >= 0.9985 and rel_l2 <= 0.03 at T=16,384 / g=8."""
+    _require_cuda()
+    dev = torch.device("cuda")
+    t, g, dim, dim_in = 16384, 8, 128, 1536
+    import comfy_kitchen as ck
+
+    x = _correlated_input(t, dim_in, 64, seed=21)
+    gen = torch.Generator(device=dev).manual_seed(22)
+    w = torch.randn(3 * g * dim, dim_in, device=dev, generator=gen, dtype=torch.bfloat16) * 0.05
+    qw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    kw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    rope = _rope_table(t, seed=23)
+    perm, inv = _morton(t, dev)
+
+    # --- Path A: full QKV -> QK-Norm -> RoPE -> permute -> sol_attn -> inv permute ---
+    qkv = x @ w.t()
+    q, k, v = qkv.split(g * dim, dim=-1)
+    q = q.view(1, t, g, dim).contiguous()
+    k = k.view(1, t, g, dim).contiguous()
+    v = v.view(1, t, g, dim).contiguous()
+    ck.rms_rope_split_half_(q, k, rope, qw, kw, epsilon=1e-5, rot_dim=96)
+    for buf in (q, k, v):
+        buf[0] = buf[0].index_select(0, perm)
+    o_a = ck.sol_attn(q, k, v, tau=1.3, tail=True, token_aug=0)
+    o_a[0] = o_a[0].index_select(0, inv)
+    del q, k, v, qkv
+
+    # --- Path B: gather X[P] -> QKV chunk -> sol_attn_chunked -> inv permute ---------
+    def chunk_fn(rows, t0, t1):
+        xs = x[t0:t1] if rows is None else x.index_select(0, rows)
+        return xs @ w.t()
+
+    passes = {"passes": 0}
+    o_b = stream_mod.run_morton_chunked_sol_attn(
+        chunk_fn, t=t, h=g, rope_freqs=rope, qk_norm_weights=(qw, kw),
+        row_perm=perm, inv_perm=inv, va=0, vb=t,
+        tau=1.3, rope_eps=1e-5, token_aug=0,
+        chunk_tokens=stream_mod.DEFAULT_CHUNK_TOKENS, pass_counter=passes,
+    )
+    assert passes["passes"] == 2, f"cold call must bootstrap (measure + quantise), got {passes['passes']}"
+
+    cos, rel = _cos(o_a, o_b), _rel(o_a, o_b)
+    print(f"\n[Track A2] T={t} g={g}: cos={cos:.6f} rel_l2={rel:.5f} passes={passes['passes']}")
+    assert cos >= 0.9985, f"streaming diverged from stock: cos={cos:.6f} < 0.9985"
+    assert rel <= 0.03, f"streaming rel_l2={rel:.5f} > 0.03"
+    del o_a, o_b, x
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_streaming_is_no_worse_than_stock_against_dense():
+    """Both are approximations; streaming must not be the *worse* one."""
+    _require_cuda()
+    dev = torch.device("cuda")
+    t, g, dim, dim_in = 8192, 2, 128, 768
+    import comfy_kitchen as ck
+
+    x = _correlated_input(t, dim_in, 48, seed=31)
+    gen = torch.Generator(device=dev).manual_seed(32)
+    w = torch.randn(3 * g * dim, dim_in, device=dev, generator=gen, dtype=torch.bfloat16) * 0.05
+    qw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    kw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    rope = _rope_table(t, seed=33)
+    perm, inv = _morton(t, dev)
+
+    qkv = x @ w.t()
+    q, k, v = qkv.split(g * dim, dim=-1)
+    q = q.view(1, t, g, dim).contiguous()
+    k = k.view(1, t, g, dim).contiguous()
+    v = v.view(1, t, g, dim).contiguous()
+    ck.rms_rope_split_half_(q, k, rope, qw, kw, epsilon=1e-5, rot_dim=96)
+    for buf in (q, k, v):
+        buf[0] = buf[0].index_select(0, perm)
+    o_dense = F.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    ).transpose(1, 2)
+    o_a = ck.sol_attn(q, k, v, tau=1.3, tail=True, token_aug=0)
+    del q, k, v, qkv
+
+    def chunk_fn(rows, t0, t1):
+        xs = x[t0:t1] if rows is None else x.index_select(0, rows)
+        return xs @ w.t()
+
+    o_b = stream_mod.run_morton_chunked_sol_attn(
+        chunk_fn, t=t, h=g, rope_freqs=rope, qk_norm_weights=(qw, kw),
+        row_perm=perm, inv_perm=None, va=0, vb=t,   # keep permuted order: A/dense are too
+        tau=1.3, rope_eps=1e-5, token_aug=0,
+    )
+    cos_stock, cos_stream = _cos(o_a, o_dense), _cos(o_b, o_dense)
+    print(
+        f"\n[Track A2] vs dense: stock={cos_stock:.6f} streaming={cos_stream:.6f} "
+        f"delta={cos_stream - cos_stock:+.2e}"
+    )
+    assert cos_stream >= cos_stock - 1e-3, (
+        f"streaming is worse than stock against dense: {cos_stream:.6f} vs {cos_stock:.6f}"
+    )
+    del o_a, o_b, o_dense, x
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_second_step_is_single_pass():
+    """Step 2 must reuse `(kmean, vscale)` and stream in exactly one producer pass."""
+    _require_cuda()
+    dev = torch.device("cuda")
+    t, g, dim, dim_in = 8192, 4, 128, 512
+
+    x = _correlated_input(t, dim_in, 48, seed=41)
+    gen = torch.Generator(device=dev).manual_seed(42)
+    w = torch.randn(3 * g * dim, dim_in, device=dev, generator=gen, dtype=torch.bfloat16) * 0.05
+    qw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    kw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    rope = _rope_table(t, seed=43)
+    perm, inv = _morton(t, dev)
+
+    def chunk_fn(rows, t0, t1):
+        xs = x[t0:t1] if rows is None else x.index_select(0, rows)
+        return xs @ w.t()
+
+    cache = stream_mod.StreamStatsCache()
+    key = (0, 0, g)
+
+    def step(counter):
+        return stream_mod.run_morton_chunked_sol_attn(
+            chunk_fn, t=t, h=g, rope_freqs=rope, qk_norm_weights=(qw, kw),
+            row_perm=perm, inv_perm=inv, va=0, vb=t,
+            tau=1.3, rope_eps=1e-5, token_aug=0,
+            stats_cache=cache, stats_key=key, pass_counter=counter,
+        )
+
+    c1 = {"passes": 0}
+    o1 = step(c1)
+    assert c1["passes"] == 2, f"cold call must run measure+quantise, got {c1['passes']}"
+    assert len(cache) == 1
+
+    c2 = {"passes": 0}
+    o2 = step(c2)
+    assert c2["passes"] == 1, f"warm step must stream once, got {c2['passes']}"
+    assert cache.hits >= 1
+
+    cos = _cos(o1, o2)
+    print(f"\n[Track A2] warm step: passes={c2['passes']} cos(step1,step2)={cos:.7f}")
+    assert cos >= 0.9999, f"cached statistics changed the result: cos={cos:.7f}"
+    del o1, o2, x
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_peak_memory_drops_at_least_35_percent():
+    """Q/K/V never materialise: measured `max_memory_allocated` must fall >= 35%."""
+    _require_cuda()
+    dev = torch.device("cuda")
+    t, g, dim, dim_in = 16384, 8, 128, 1536
+    import comfy_kitchen as ck
+
+    x = _correlated_input(t, dim_in, 64, seed=51)
+    gen = torch.Generator(device=dev).manual_seed(52)
+    w = torch.randn(3 * g * dim, dim_in, device=dev, generator=gen, dtype=torch.bfloat16) * 0.05
+    qw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    kw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    rope = _rope_table(t, seed=53)
+    perm, inv = _morton(t, dev)
+
+    def path_a():
+        qkv = x @ w.t()
+        q, k, v = qkv.split(g * dim, dim=-1)
+        q = q.view(1, t, g, dim).contiguous()
+        k = k.view(1, t, g, dim).contiguous()
+        v = v.view(1, t, g, dim).contiguous()
+        ck.rms_rope_split_half_(q, k, rope, qw, kw, epsilon=1e-5, rot_dim=96)
+        for buf in (q, k, v):
+            buf[0] = buf[0].index_select(0, perm)
+        o = ck.sol_attn(q, k, v, tau=1.3, tail=True, token_aug=0)
+        o[0] = o[0].index_select(0, inv)
+        return o
+
+    def chunk_fn(rows, t0, t1):
+        xs = x[t0:t1] if rows is None else x.index_select(0, rows)
+        return xs @ w.t()
+
+    def path_b():
+        return stream_mod.run_morton_chunked_sol_attn(
+            chunk_fn, t=t, h=g, rope_freqs=rope, qk_norm_weights=(qw, kw),
+            row_perm=perm, inv_perm=inv, va=0, vb=t,
+            tau=1.3, rope_eps=1e-5, token_aug=0,
+        )
+
+    peaks = {}
+    for tag, fn in (("A", path_a), ("B", path_b)):
+        out = fn()
+        torch.cuda.synchronize()
+        del out
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        out = fn()
+        torch.cuda.synchronize()
+        peaks[tag] = torch.cuda.max_memory_allocated() / 2 ** 20
+        del out
+
+    drop = 1.0 - peaks["B"] / peaks["A"]
+    print(
+        f"\n[Track A2] T={t} g={g}: peakA={peaks['A']:.1f} MiB  "
+        f"peakB={peaks['B']:.1f} MiB  drop={drop:.1%}"
+    )
+    assert drop >= 0.35, f"peak VRAM only dropped {drop:.1%} (< 35%)"
+    del x
+    torch.cuda.empty_cache()
+
+
+CKPT_PATH = (
+    r"D:\comfyui\ComfyUI\models\unet"
+    r"\dasiwa_minimax_h3_ref2va_v5xs_pruned_graviton_turbo_int8_row-wise_convrot_runtime_mixed.safetensors"
+)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_block_forward_streaming_matches_stock():
+    """End-to-end wiring on the real INT8 `blocks.0`: A2 must not change the block output.
+
+    This is the only test that exercises `_run_chunked_attention_int8`'s streaming branch
+    (row-gather + per-chunk QKV GEMM + LoRA addmm), so a silently wrong slice order or a
+    double-applied LoRA shows up here and nowhere else.
+    """
+    _require_cuda()
+    if not os.path.exists(CKPT_PATH):
+        pytest.skip("dasiwa INT8 checkpoint not present")
+
+    import types
+
+    import comfy.ops
+    from comfy.ldm.minimax.model import DiTBlock, rope_rotation_table
+    from safetensors import safe_open
+
+    dev = torch.device("cuda")
+    dtype = torch.bfloat16
+    ops = comfy.ops.mixed_precision_ops(compute_dtype=dtype)
+    block = DiTBlock(
+        hidden=5376, heads=56, head_dim=128, ffn=14336, t_dim=8,
+        eps=1e-5, qk_eps=1e-5, apply_silu=False, adaln_dtype=torch.float32,
+        gate_compress=False, dtype=dtype, device="cpu", operations=ops,
+    )
+    sd = {}
+    with safe_open(CKPT_PATH, framework="pt", device="cpu") as f:
+        for key in f.keys():
+            if key.startswith("blocks.0."):
+                sd[key[len("blocks.0."):]] = f.get_tensor(key)
+    block.load_state_dict(sd, strict=False)
+    del sd
+    block.to(device=dev).requires_grad_(False).eval()
+
+    s = 2048
+    va = 384
+    n_vid = s - va
+    gen = torch.Generator(device=dev).manual_seed(77)
+    x0 = torch.randn(s, 5376, dtype=dtype, device=dev, generator=gen) * 0.4
+    t_emb = torch.randn(2, 8, dtype=dtype, device=dev, generator=gen) * 0.2
+    mod_segs = [(0, 128, 1), (128, 384, 5), (384, s, 0)]
+    angles = torch.randn(s, 96, dtype=torch.float32, device=dev, generator=gen) * 0.3
+    rope = rope_rotation_table(angles, dtype)
+    torch.cuda.empty_cache()
+
+    grid = (13, 8, 16)  # 13*8*16 == 1664 == n_vid
+    assert grid[0] * grid[1] * grid[2] == n_vid
+    rel_fwd, rel_inv = cs._morton_shift_rel_perms(grid, va, dev)
+
+    # `_make_chunked_block_forward` defers to `attn.forward` unless it carries the
+    # `_is_chunked_sage_attn` marker, so patch it the way the node does (chained order).
+    block.attn.forward = types.MethodType(
+        cs._make_chunked_attn_forward(head_chunks=14, token_chunk=2048), block.attn
+    )
+    block.forward = types.MethodType(
+        cs._make_chunked_block_forward(head_chunks=14, out_proj_mode="exact", token_chunk=2048), block
+    )
+
+    base_ctx = {
+        "tau": 1.3,
+        "topk_ratio": 0.0,
+        "token_aug": 64,
+        "sink_blocks": (0, (va + 63) // 64),
+        "sink_q": (0, (va + 63) // 64),
+        "dense_blocks": frozenset(),
+        "shift_va": va,
+        "shift_vb": s,
+        "shift_rel_fwd": rel_fwd,
+        "shift_rel_inv": rel_inv,
+    }
+
+    cache = stream_mod.StreamStatsCache()
+    passes = {"passes": 0}
+
+    def _run(streaming: bool):
+        ctx = dict(base_ctx)
+        ctx.update(
+            layer_schedule="uniform",
+            num_blocks=50,
+            layer_schedule_active=True,
+            streaming=streaming,
+            stream_stats=cache if streaming else None,
+            stream_chunk_tokens=512,   # force several chunks so the gather path runs repeatedly
+            _a2_pass_counter=passes,
+        )
+        return block(
+            x0.clone(), t_emb, mod_segs, rope,
+            transformer_options={"_chunked_sage_sol_ctx": ctx, "block_index": 1, "sigmas": torch.tensor([0.4])},
+        )
+
+    with torch.inference_mode():
+        out_stock = _run(False)
+        assert passes["passes"] == 0, "stock path must not touch the streaming engine"
+        cache.clear()
+        out_stream = _run(True)
+        # 14 head groups x 2 passes (cold bootstrap) — proves the branch really ran.
+        assert passes["passes"] == 28, f"expected 14 groups x 2 passes, got {passes['passes']}"
+
+    cos, rel = _cos(out_stream, out_stock), _rel(out_stream, out_stock)
+    print(f"\n[Track A2] block.0 S={s}: cos={cos:.6f} rel_l2={rel:.5f}")
+    assert cos >= 0.999, f"A2 wiring changed the block output: cos={cos:.6f}"
+    assert rel <= 0.03, f"A2 wiring rel_l2={rel:.5f}"
+    del out_stock, out_stream, block, x0
+    torch.cuda.empty_cache()
+
+
+if __name__ == "__main__":
+    t0 = time.time()
+
+    def _run(fn):
+        label = fn.__name__
+        try:
+            fn()
+        except _SkipTest as exc:
+            print(f"[SKIP] {label}: {exc}")
+            return
+        print(f"[PASS] {label}")
+
+    def _run_cuda(fn):
+        if not torch.cuda.is_available():
+            print(f"[SKIP] {fn.__name__}: needs CUDA")
+            return
+        _run(fn)
+
+    _run(test_probe_sol_chunked_support)
+    _run(test_stats_cache_lifecycle)
+    _run(test_row_perm_is_identity_outside_video_span)
+    _run(test_a2_gating_helpers)
+    _run(test_sol_ctx_carries_streaming_state)
+    _run(test_vram_plan_shrinks_under_streaming)
+    _run_cuda(test_permutation_exchange_is_exact)
+    _run_cuda(test_streaming_matches_full_path)
+    _run_cuda(test_streaming_is_no_worse_than_stock_against_dense)
+    _run_cuda(test_second_step_is_single_pass)
+    _run_cuda(test_peak_memory_drops_at_least_35_percent)
+    _run_cuda(test_block_forward_streaming_matches_stock)
+    print(f"\nALL TRACK A2 TESTS PASSED in {time.time() - t0:.1f}s")
