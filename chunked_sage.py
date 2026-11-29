@@ -427,6 +427,22 @@ def _apply_a3_context(sol_ctx: dict, sol_cfg: dict, transformer_options, layout,
         return sol_ctx
     if stride <= 1:
         return sol_ctx
+    # Track A3 is DISABLED. Two measured dead ends on a 4060 (T=65536 -> 40320, H=14):
+    #   1. `ck.sol_attn` + `sink_blocks` over the compressed tail: 65.7 ms vs 44.6 ms baseline
+    #      (0.68x). Forcing every query block to attend 33.5% of the keys exactly costs more than
+    #      the token reduction saves. With `sink_q=(0,N)` it degrades to 100% dense: 155.9 ms.
+    #   2. The Phase A3b Triton replacement (`seamkit_ext.mass_sol_attn_triton`) is numerically
+    #      correct (cos 0.9999962 vs the eager golden) but still 98.7 ms (0.45x) because its exact
+    #      branch runs at ~22 TFLOPS where `ck.sol_attn`'s INT8 kernel runs at ~55.
+    # Arming this here would silently make Pass-2 SLOWER, so refuse loudly instead.
+    # See docs/V3_EXTREME_8GB_EXPLORATION_ROADMAP.md  §Track A3 落地状态.
+    if "a3_disabled" not in _A3_NOTE:
+        _A3_NOTE.add("a3_disabled")
+        logger.warning(
+            "Track A3 (route3_bg_stride=%s) is disabled: the beta path measured 0.45-0.68x of the "
+            "uncompressed baseline on a 4060, i.e. slower. Staying on the uncompressed route.",
+            stride)
+    return sol_ctx
     r3 = transformer_options.get("route3") if isinstance(transformer_options, dict) else None
     if not isinstance(r3, dict):
         return sol_ctx

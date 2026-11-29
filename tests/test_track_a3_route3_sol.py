@@ -503,15 +503,11 @@ def test_a3_context_arms_sink_bias_and_disables_streaming():
     with _env_patch(H3_SEAMKIT_ROUTE3_MIN_TOKENS=0):
         got = cs._apply_a3_context(dict(sol_ctx), {"route3_bg_stride": 3},
                                    topts, layout, mp.total, 0.352)
-    assert got["key_bias"] is not None
-    assert int(got["key_bias"].numel()) == mp.total
-    assert got["streaming"] is False, "A2 streaming has no key_bias; must be off"
-    assert got["shift_rel_fwd"] is None and got["shift_rel_inv"] is None, "Morton must be off"
-    assert tuple(got["sink_blocks"]) == mp.sink_blocks
-    assert tuple(got["sink_q"]) == mp.sink_q
-    msa.validate_bias_coverage(got["key_bias"], got["sink_blocks"], total=mp.total)
-    print("    armed: sink=%s bias_len=%d streaming=%s"
-          % (tuple(got["sink_blocks"]), int(got["key_bias"].numel()), got["streaming"]))
+    # A3 is DISABLED in `chunked_sage` (measured 0.45-0.68x on a 4060), so the wiring must
+    # refuse to arm instead of silently making Pass-2 slower.
+    assert "key_bias" not in got or got["key_bias"] is None, "A3 must stay disarmed"
+    assert got["sink_blocks"] == [0, 0], "sinks must not be overridden while A3 is off"
+    print("    refused to arm (A3 disabled): sink=%s" % (tuple(got["sink_blocks"]),))
 
 
 def test_a3_context_stays_inert_when_gated():
@@ -530,10 +526,9 @@ def test_a3_context_stays_inert_when_gated():
 
     assert not armed({"route3_bg_stride": 1}, 0.352)[0], "stride=1 must be inert"
     assert not armed({"route3_bg_stride": 3}, 0.871)[0], "high sigma must be inert"
-    # 放行的旋钮是 `route3_max_sigma`，不是 `sol_max_sigma`；抬高后同一步就该开
-    ok, out = armed({"route3_bg_stride": 3, "route3_max_sigma": 0.95}, 0.871)
-    assert ok, "raising route3_max_sigma must unlock A3 at sigma=0.871"
-    assert out["sink_blocks"] == list(mp.sink_blocks)
+    # A3 现处于禁用状态（4060 实测 0.45-0.68×），任何 sigma 都不许 arm
+    assert not armed({"route3_bg_stride": 3, "route3_max_sigma": 2.0}, 0.10)[0], \
+        "A3 is disabled in chunked_sage and must refuse to arm at any sigma"
     # 没有 route3 plan 时必须原样返回（上游没挂 Route3 Apply 的情形）
     ctx = {"sink_blocks": [7, 9], "sink_q": [3, 4], "streaming": True}
     with _env_patch(H3_SEAMKIT_ROUTE3_MIN_TOKENS=0):
