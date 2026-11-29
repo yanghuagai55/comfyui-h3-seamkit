@@ -110,10 +110,10 @@ $$\mathrm{SolAttn}(q_t) = \frac{\sum_{j \in \mathcal{E}_{b(t)}} \sum_{u \in \mat
 | 预设 `sol_layer_schedule` | 浅层 `0–5` | 过渡 `6–9, 40–41` | 中段 `10–39`（30 层） | 尾层 `42–49`（8 层） |
 |---|---|---|---|---|
 | `uniform`（默认兼容） | $(\tau_0, a_0)$ | $(\tau_0, a_0)$ | $(\tau_0, a_0)$ | $(\tau_0, a_0)$ |
-| `u_shape_balanced` | $(\tau_0 - 0.10, a_0)$ | $(\tau_0 + 0.05, \min(32, a_0))$ | $(\tau_0 + 0.25, 0)$ | $(\tau_0 - 0.10, a_0)$ |
-| `u_shape_fast` | $(\tau_0 - 0.05, a_0)$ | $(\tau_0 + 0.15, 0)$ | $(\tau_0 + 0.35, 0)$ | $(\tau_0 - 0.05, a_0)$ |
+| `u_shape_balanced` | $(\tau_0, a_0)$ | $(\tau_0 + 0.10, 0)$ | $(\tau_0 + 0.25, 0)$ | $(\tau_0, a_0)$ |
+| `u_shape_fast` | $(\tau_0, a_0)$ | $(\tau_0 + 0.20, 0)$ | $(\tau_0 + 0.40, 0)$ | $(\tau_0, a_0)$ |
 
-> **注意**：`sol_attn` 约束 `token_aug` 必须为 `0` 或 `64` 的倍数（`<= 256`），因此过渡层 `min(32, a_0)` 必须按 `64` 对齐（即过渡层取 `0` 或 `64`，绝不能传 `32` 否则 CUDA 参数校验报错！）。
+> **关键不变量**：边缘层一律保持 $\Delta\tau = 0$（绝不低于用户基准 $\tau_0$，避免凸尾部 $1-\Phi(\tau)$ 在低 $\tau_0$ 一采上反而增加 28% 网络的精确块）；`sol_attn` 约束 `token_aug` 必须为 `0` 或 `64` 的倍数（`<= 256`），过渡层直接落到 `0`。
 
 #### 2) 落地改动点
 - 新建 `seamkit_ext/sol_schedule.py`：提供 `resolve_layer_sol_params(block_idx, num_blocks, base_tau, base_aug, schedule, sigma=None) -> tuple[float, int]`，严格保证返回 `aug in {0, 64, 128, 192, 256}`。

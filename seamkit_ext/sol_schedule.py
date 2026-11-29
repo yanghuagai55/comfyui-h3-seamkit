@@ -75,23 +75,28 @@ _BAND_WEIGHTS: tuple[tuple[str, int], ...] = (
 _REF_DEPTH = sum(w for _, w in _BAND_WEIGHTS)
 
 # (tau delta vs base, token_aug policy) per band.
-#   "base"  -> keep base_aug
-#   "min32" -> align_token_aug(min(32, base_aug))  == 0 for every legal base_aug
-#   "zero"  -> 0
+#   "base" -> keep base_aug
+#   "zero" -> 0
+#
+# Invariant: `d_tau >= 0` on EVERY band. Edge layers (head 0-5, tail 42-49) anchor at the
+# user's baseline `(tau0, aug0)` instead of dipping below `tau0`: because the Gaussian tail
+# `1 - Phi(tau)` is strictly convex for `tau > 0`, lowering `tau` at the edges adds MORE
+# exact blocks per unit delta than raising `tau` in the interior saves (e.g. on Pass-1 at
+# `tau0=1.10`, `-0.10` inflates edge exact blocks 13.6% -> 15.9% on 28% of the network!).
 _SCHEDULE_TABLE: dict[str, dict[str, tuple[float, str]]] = {
     "u_shape_balanced": {
-        "head": (-0.10, "base"),
-        "trans_a": (+0.05, "min32"),
+        "head": (0.00, "base"),
+        "trans_a": (+0.10, "zero"),
         "mid": (+0.25, "zero"),
-        "trans_b": (+0.05, "min32"),
-        "tail": (-0.10, "base"),
+        "trans_b": (+0.10, "zero"),
+        "tail": (0.00, "base"),
     },
     "u_shape_fast": {
-        "head": (-0.05, "base"),
-        "trans_a": (+0.15, "zero"),
-        "mid": (+0.35, "zero"),
-        "trans_b": (+0.15, "zero"),
-        "tail": (-0.05, "base"),
+        "head": (0.00, "base"),
+        "trans_a": (+0.20, "zero"),
+        "mid": (+0.40, "zero"),
+        "trans_b": (+0.20, "zero"),
+        "tail": (0.00, "base"),
     },
 }
 
@@ -178,8 +183,6 @@ def layer_band(block_idx: object, num_blocks: object) -> str:
 def _aug_for_policy(policy: str, base_aug: int) -> int:
     if policy == "base":
         return align_token_aug(base_aug)
-    if policy == "min32":
-        return align_token_aug(min(32, align_token_aug(base_aug)))
     return 0
 
 

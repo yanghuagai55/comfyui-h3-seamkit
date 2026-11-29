@@ -43,6 +43,7 @@ logger = logging.getLogger("comfyui-h3-seamkit.seamkit_ext.sol_streaming")
 
 __all__ = [
     "DEFAULT_CHUNK_TOKENS",
+    "MIN_STREAMING_TOKENS",
     "ChunkedSupport",
     "StreamStatsCache",
     "probe_sol_chunked_support",
@@ -53,11 +54,16 @@ __all__ = [
 #: Chunk length fed to `sol_attn_chunked` (roadmap: M = 4096, 64-aligned starts).
 DEFAULT_CHUNK_TOKENS = 4096
 
+#: Minimum sequence length to auto-arm A2 streaming. Below 65,536 tokens (e.g. 544p Pass-1
+#: `S=45,283` at `hc=2`), BF16 Q/K/V already fits comfortably in 8GB VRAM (`min_safe_hc=2`),
+#: so chunking buys zero `hc` reduction while adding micro-GEMM + copy overhead.
+MIN_STREAMING_TOKENS = 65536
+
 _SOL_HD = 128
 
 _CHUNKED_REQUIRED: tuple[str, ...] = (
     "qkv_chunks", "t", "h", "rope_freqs", "qk_norm_weights", "kmean", "vscale",
-    "tau", "scale", "sink_blocks", "sink_q", "tail", "token_aug",
+    "tau", "topk_ratio", "scale", "sink_blocks", "sink_q", "tail", "token_aug",
 )
 _PRODUCER_SYMBOLS: tuple[str, ...] = (
     "sol_attn_plan", "sol_producer_begin", "sol_producer_chunk", "sol_attn_core",
@@ -177,53 +183,80 @@ def _chunked_callable():
 # Cross-step `(kmean, vscale)` cache
 # ---------------------------------------------------------------------------
 
-def stats_signature(t: int, va: int, vb: int, device: torch.device | str | None = None) -> tuple:
-    """Identity of one streaming layout; a change invalidates every cached statistic.
+def stats_signature(
+    t: int,
+    va: int,
+    vb: int,
+    device: torch.device | str | None = None,
+    cond_tag: str = "",
+) -> tuple:
+    """Identity of one streaming layout + CFG branch (`cond` vs `uncond`).
 
-    The group width is part of the per-entry key instead, because one step streams several
-    head groups with different `h` through the same cache.
+    Including `cond_tag` alongside `(t, va, vb, device)` prevents positive Ref2VA and
+    negative T2VA CFG branches inside the same denoising step from thrashing each other's
+    `(kmean, vscale)` slots (which otherwise forces 2-pass bootstrap on every single step!).
     """
     dev = "" if device is None else str(device)
-    return (int(t), int(va), int(vb), dev)
+    return (int(t), int(va), int(vb), dev, str(cond_tag or ""))
 
 
 class StreamStatsCache:
-    """Per `(block, group)` `(kmean, vscale)` carried across denoise steps.
+    """Multi-slot per `(block, group)` `(kmean, vscale)` cache carried across denoise steps.
 
-    Both tensors are `[h, 128] fp32` (~7 KB for `h=14`), so a 50-block / 4-group model
-    holds ~2.8 MB. Cleared when:
-
-    * the streaming shape changes (`t`, group width, video span, device) — new resolution,
-      a different head split, or a re-layout;
-    * `sigma` moves **upward**, which inside one sampler run never happens — it means a
-      new pass or a restart, and last run's quantisation scales must not leak into it.
+    Keeps up to `max_slots` (default 4) independent layout/CFG slots (e.g. `cond` Ref2VA
+    and `uncond` T2VA alternate cleanly every step with 100% warm hits from step 2 onward!).
+    Each slot holds `[h, 128] fp32` pairs (~2.8 MB per slot for 50 blocks x 4 groups) and
+    is cleared independently when THAT slot's `sigma` moves upward (new pass / restart).
     """
 
-    __slots__ = ("_signature", "_last_sigma", "_data", "hits", "misses", "resets")
+    __slots__ = ("_max_slots", "_slots", "_active_sig", "hits", "misses", "resets")
 
-    def __init__(self) -> None:
-        self._signature: tuple | None = None
-        self._last_sigma: float | None = None
-        self._data: dict = {}
+    def __init__(self, max_slots: int = 4) -> None:
+        self._max_slots = max(1, int(max_slots))
+        # Ordered insertion/LRU map: signature -> {"last_sigma": float | None, "data": dict}
+        self._slots: dict[tuple | None, dict] = {}
+        self._active_sig: tuple | None = None
         self.hits = 0
         self.misses = 0
         self.resets = 0
 
+    def _active_slot(self) -> dict:
+        slot = self._slots.get(self._active_sig)
+        if slot is None:
+            slot = {"last_sigma": None, "data": {}}
+            self._slots[self._active_sig] = slot
+        return slot
+
     def sync(self, signature: tuple, sigma: float | None = None) -> bool:
-        """Align the cache with the current step. Returns `True` when it was cleared."""
-        reset = signature != self._signature
-        if not reset and sigma is not None and self._last_sigma is not None:
-            reset = float(sigma) > float(self._last_sigma) + 1e-3
+        """Select (or reset) the slot for `signature`. Returns `True` when the slot was cleared."""
+        slot = self._slots.get(signature)
+        reset = slot is None
+        if not reset and sigma is not None and slot["last_sigma"] is not None:
+            reset = float(sigma) > float(slot["last_sigma"]) + 1e-3
+
         if reset:
-            self._data.clear()
-            self._signature = signature
+            slot = {"last_sigma": None, "data": {}}
+            self._slots.pop(signature, None)
+            self._slots[signature] = slot
+            while len(self._slots) > self._max_slots:
+                oldest_key = next(iter(self._slots))
+                if oldest_key == signature:
+                    break
+                del self._slots[oldest_key]
             self.resets += 1
+        else:
+            # Refresh LRU position
+            self._slots.pop(signature, None)
+            self._slots[signature] = slot
+
+        self._active_sig = signature
         if sigma is not None:
-            self._last_sigma = float(sigma)
+            slot["last_sigma"] = float(sigma)
         return reset
 
     def get(self, key) -> tuple[torch.Tensor, torch.Tensor] | None:
-        hit = self._data.get(key)
+        slot = self._slots.get(self._active_sig)
+        hit = slot["data"].get(key) if slot is not None else None
         if hit is None:
             self.misses += 1
         else:
@@ -231,15 +264,15 @@ class StreamStatsCache:
         return hit
 
     def put(self, key, kmean: torch.Tensor, vscale: torch.Tensor) -> None:
-        self._data[key] = (kmean, vscale)
+        self._active_slot()["data"][key] = (kmean, vscale)
 
     def clear(self) -> None:
-        self._data.clear()
-        self._signature = None
-        self._last_sigma = None
+        self._slots.clear()
+        self._active_sig = None
 
     def __len__(self) -> int:
-        return len(self._data)
+        slot = self._slots.get(self._active_sig)
+        return len(slot["data"]) if slot is not None else 0
 
 
 # ---------------------------------------------------------------------------
@@ -268,12 +301,19 @@ def _gather_rope_rows(rope_freqs: torch.Tensor, row_perm: torch.Tensor, t: int) 
     """Row-gather a rotation table laid out as `[..., T, ..., rot/2, 2, 2]`.
 
     H3 hands us `[1, T, 1, rot/2, 2, 2]` (see `rope_rotation_table`), so the token axis
-    is **dim 1**, not dim 0 — indexing dim 0 silently touches the batch axis and lands
-    out of bounds inside the CUDA gather kernel.
+    is **dim 1**, not dim 0 — indexing dim 0 silently touches the batch axis (and would
+    mis-fire even for `T == 1` if dim 0 were checked first!).
     """
-    for dim in range(rope_freqs.dim() - 3):
-        if rope_freqs.shape[dim] == int(t):
-            return rope_freqs.index_select(dim, row_perm)
+    t = int(t)
+    idx = row_perm if row_perm.device == rope_freqs.device else row_perm.to(rope_freqs.device)
+    if rope_freqs.ndim == 6 and rope_freqs.shape[1] == t:
+        return rope_freqs.index_select(1, idx)
+    # Prefer non-batch axes (dim >= 1) when batch dim is singleton so T == 1 stays safe.
+    lead = rope_freqs.dim() - 3
+    search_dims = list(range(1, lead)) + [0] if (lead >= 2 and rope_freqs.shape[0] == 1) else list(range(lead))
+    for dim in search_dims:
+        if rope_freqs.shape[dim] == t:
+            return rope_freqs.index_select(dim, idx)
     raise ValueError(
         f"sol_streaming: rope_freqs {tuple(rope_freqs.shape)} has no axis of length T={t}"
     )
@@ -291,6 +331,7 @@ def run_morton_chunked_sol_attn(
     va: int = 0,
     vb: int = 0,
     tau: float = 1.0,
+    topk_ratio: float = 0.0,
     scale: float | None = None,
     sink_blocks=None,
     sink_q=None,
@@ -301,6 +342,7 @@ def run_morton_chunked_sol_attn(
     stats_cache: StreamStatsCache | None = None,
     stats_key=None,
     pass_counter: dict | None = None,
+    rope_already_permuted: bool = False,
 ) -> torch.Tensor:
     """Run one head group through `sol_attn_chunked` without materialising Q/K/V.
 
@@ -308,8 +350,9 @@ def run_morton_chunked_sol_attn(
     projection of the **already-permuted** rows. ``rows`` is the global gather index
     (or ``None`` when the phase permutation is the identity, so the caller can slice).
 
-    ``rope_freqs`` arrives in base order (the caller permutes `X` rows), so it is
-    gathered here with the same ``row_perm`` before the packed-FAB build.
+    ``rope_freqs`` arrives in base order unless ``rope_already_permuted=True`` (used when
+    a block reuses one permuted rotation table across all `hc` head groups so `comfy_kitchen`'s
+    single-entry `_ROPE_FAB_CACHE` hits on groups `1..hc-1`).
 
     Returns the output **already inverse-permuted** back to base order.
     """
@@ -320,7 +363,10 @@ def run_morton_chunked_sol_attn(
     chunk = max(64, (int(chunk_tokens) // 64) * 64)
 
     # Phase-φ rotation table: same row order as the QKV chunks we are about to build.
-    rope_src = rope_freqs if row_perm is None else _gather_rope_rows(rope_freqs, row_perm, t)
+    if row_perm is None or rope_already_permuted:
+        rope_src = rope_freqs
+    else:
+        rope_src = _gather_rope_rows(rope_freqs, row_perm, t)
 
     cached = stats_cache.get(stats_key) if (stats_cache is not None and stats_key is not None) else None
     kmean = cached[0] if cached is not None else None
@@ -354,6 +400,7 @@ def run_morton_chunked_sol_attn(
         kmean=kmean,
         vscale=vscale,
         tau=float(tau),
+        topk_ratio=float(topk_ratio),
         scale=scale,
         sink_blocks=None if sink_blocks is None else list(sink_blocks),
         sink_q=None if sink_q is None else list(sink_q),

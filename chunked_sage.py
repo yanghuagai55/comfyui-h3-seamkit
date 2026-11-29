@@ -464,6 +464,13 @@ def _build_sol_context(layout, seq_len: int, sol_cfg: dict, transformer_options:
         else:
             eff_dense = sol_cfg.get("sol_dense_blocks_set", frozenset())
 
+    stream_min_tokens = int(
+        sol_cfg.get("sol_stream_min_tokens", _seamkit_stream.MIN_STREAMING_TOKENS)
+    )
+    eff_step_streaming = bool(sol_cfg.get("sol_streaming", False)) and (seq_len >= stream_min_tokens)
+    vid_va = int(vid_span[0]) if vid_span is not None else 0
+    vid_vb = int(vid_span[1]) if vid_span is not None else int(seq_len)
+
     sol_ctx = {
         "tau": eff_tau,
         "topk_ratio": float(sol_cfg.get("sol_topk_ratio", 0.0)),
@@ -476,23 +483,28 @@ def _build_sol_context(layout, seq_len: int, sol_cfg: dict, transformer_options:
         "layer_schedule": str(sol_cfg.get("sol_layer_schedule", "uniform") or "uniform"),
         "num_blocks": int(sol_cfg.get("num_blocks", 0) or 0),
         "layer_schedule_active": not use_tight_low_sigma,
-        # Track A2 streaming (Morton-before-QKV). `streaming` is only True when the node
-        # probe passed AND the model really is INT8 ConvRot; see execute().
-        "streaming": bool(sol_cfg.get("sol_streaming", False)),
+        # Track A2 streaming (Morton-before-QKV). Only armed when the probe passed, qkv_proj is
+        # INT8 ConvRot, AND `seq_len >= sol_stream_min_tokens` (avoids net-negative micro-chunking
+        # on short Pass-1 sequences like 544p S=45k where `hc=2` already fits cleanly in 8GB).
+        "streaming": eff_step_streaming,
         "stream_chunk_tokens": int(
             sol_cfg.get("sol_stream_chunk_tokens", _seamkit_stream.DEFAULT_CHUNK_TOKENS)
         ),
         "stream_stats": sol_cfg.get("sol_stream_stats"),
     }
 
-    # One sync per step: drops last run's quantisation scales when the layout changes or
-    # `sigma` starts climbing again (new pass / restart).
+    # One sync per forward: tracks independent slots per `(seq_len, va, vb, device, cond_or_uncond)`
+    # so CFG `cond` (Ref2VA) and `uncond` (T2VA) alternate cleanly without thrashing each other's
+    # `(kmean, vscale)` scales into 2-pass bootstrap on every step!
     _stats = sol_ctx["stream_stats"]
     if _stats is not None and sol_ctx["streaming"]:
         try:
             _dev = getattr(getattr(layout, "position_ids", None), "device", None)
+            _cond_tag = ""
+            if isinstance(transformer_options, dict) and "cond_or_uncond" in transformer_options:
+                _cond_tag = str(transformer_options.get("cond_or_uncond"))
             _stats.sync(
-                _seamkit_stream.stats_signature(seq_len, sink_blocks[0], sink_blocks[1], _dev),
+                _seamkit_stream.stats_signature(seq_len, vid_va, vid_vb, _dev, cond_tag=_cond_tag),
                 cur_sigma,
             )
         except Exception:  # never let bookkeeping break the sampler
@@ -579,9 +591,27 @@ def _a2_enabled(sol_ctx: dict | None) -> bool:
     return bool(sol_ctx and sol_ctx.get("streaming"))
 
 
-def _a2_ready(sol_ctx: dict | None, rope_freqs) -> bool:
-    """A2 needs a rotation table: `sol_attn_chunked` fuses RoPE and has no fallback."""
-    return _a2_enabled(sol_ctx) and rope_freqs is not None
+def _a2_ready(
+    sol_ctx: dict | None,
+    rope_freqs,
+    block_idx: int | None = None,
+    dtype: torch.dtype | None = None,
+    head_dim: int = 128,
+) -> bool:
+    """True when THIS block should execute via Track A2 `sol_attn_chunked`.
+
+    Strictly respects `sol_ctx["dense_blocks"]` (e.g. `48-49@0.35` or Tight-Sol edge dense
+    blocks), `rope_freqs is not None`, `bf16/fp16`, and `head_dim == 128`.
+    """
+    if not _a2_enabled(sol_ctx) or rope_freqs is None:
+        return False
+    if block_idx is not None and block_idx in (sol_ctx.get("dense_blocks") or ()):
+        return False
+    if dtype is not None and dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if int(head_dim) != 128:
+        return False
+    return True
 
 
 def _a2_row_perm(sol_ctx: dict, phase: int, fwd: torch.Tensor, va: int, vb: int, t: int) -> torch.Tensor:
@@ -594,32 +624,76 @@ def _a2_row_perm(sol_ctx: dict, phase: int, fwd: torch.Tensor, va: int, vb: int,
     hit = cache.get(int(phase))
     if hit is not None:
         return hit
-    rows = torch.arange(int(t), device=fwd.device, dtype=torch.int64)
-    rows[int(va) : int(vb)] = fwd.to(torch.int64) + int(va)
+    va_i, vb_i, t_i = int(va), int(vb), int(t)
+    if not (0 <= va_i < vb_i <= t_i) or int(fwd.numel()) != (vb_i - va_i):
+        raise ValueError(
+            f"_a2_row_perm: invalid span [{va_i},{vb_i}) for T={t_i}, fwd_len={int(fwd.numel())}"
+        )
+    rows = torch.arange(t_i, device=fwd.device, dtype=torch.int64)
+    rows[va_i:vb_i] = fwd.to(torch.int64) + va_i
     cache[int(phase)] = rows
     return rows
 
 
-def _make_qkv_chunk_fn(gemm, inner: int, c0: int, c1: int, g: int, head_dim: int, dtype, device):
-    """Build `(rows, t0, t1) -> [t1-t0, 3*g*128]` from a row-aware QKV slice GEMM.
+def _a2_block_rope_src(
+    sol_ctx: dict,
+    phase: int,
+    rope_freqs: torch.Tensor,
+    row_perm: torch.Tensor | None,
+    t: int,
+) -> torch.Tensor:
+    """Return the phase-permuted `rope_freqs` with a 1-entry cache shared across all `hc` groups.
 
-    `gemm(sel, r0, r1)` receives **one** row selector and must return `[len(sel), r1-r0]`
-    with the LoRA side-branch already added. `sel` is a global gather index when the
-    phase permutation is non-identity, or `slice(t0, t1)` when it is the identity
-    (`shift_rel_fwd[phase] is None`, true for every 4th block). Normalising to a single
-    selector here is what keeps a chunk from ever covering more rows than it declares.
+    Avoids re-gathering `[1, T, 1, 48, 2, 2]` and thrashing `comfy_kitchen`'s single-entry
+    `_ROPE_FAB_CACHE` on every head group inside the same block, while keeping at most ONE
+    permuted table alive in VRAM at any time.
+    """
+    if row_perm is None:
+        return rope_freqs
+    key = (int(phase), id(rope_freqs), int(t))
+    cached = sol_ctx.get("_a2_rope_cache")
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    rope_src = _seamkit_stream._gather_rope_rows(rope_freqs, row_perm, int(t))
+    sol_ctx["_a2_rope_cache"] = (key, rope_src)
+    return rope_src
+
+
+def _make_qkv_chunk_fn(
+    x_qdata: torch.Tensor,
+    x_scale: torch.Tensor,
+    qkv_mid: torch.Tensor | None,
+    gemm_chunk,
+    inner: int,
+    c0: int,
+    c1: int,
+    g: int,
+    head_dim: int,
+    dtype,
+    device,
+):
+    """Build `(rows, t0, t1) -> [t1-t0, 3*g*128]` with **single** row gather per chunk.
+
+    Gathers `(xq_c, xs_c, mid_c)` ONCE via `index_select(0, rows)` (or zero-copy slice when
+    `rows is None`), then writes Q, K, V sequentially into `fused` so peak chunk scratch is
+    `4 * width` (fused + 1 active GEMM output) instead of `6 * width` + 3x redundant gathers.
     """
     width = int(g) * int(head_dim)
 
     def _chunk(rows, t0: int, t1: int) -> torch.Tensor:
-        sel = slice(int(t0), int(t1)) if rows is None else rows
-        q = gemm(sel, c0, c1)
-        k = gemm(sel, inner + c0, inner + c1)
-        v = gemm(sel, 2 * inner + c0, 2 * inner + c1)
-        fused = torch.empty((q.shape[0], 3 * width), dtype=dtype, device=device)
-        fused[:, :width] = q
-        fused[:, width : 2 * width] = k
-        fused[:, 2 * width :] = v
+        if rows is None:
+            xq_c = x_qdata[int(t0) : int(t1)]
+            xs_c = x_scale[int(t0) : int(t1)]
+            mid_c = None if qkv_mid is None else qkv_mid[int(t0) : int(t1)]
+        else:
+            xq_c = x_qdata.index_select(0, rows)
+            xs_c = x_scale.index_select(0, rows)
+            mid_c = None if qkv_mid is None else qkv_mid.index_select(0, rows)
+
+        fused = torch.empty((int(xq_c.shape[0]), 3 * width), dtype=dtype, device=device)
+        fused[:, :width] = gemm_chunk(xq_c, xs_c, mid_c, c0, c1)
+        fused[:, width : 2 * width] = gemm_chunk(xq_c, xs_c, mid_c, inner + c0, inner + c1)
+        fused[:, 2 * width :] = gemm_chunk(xq_c, xs_c, mid_c, 2 * inner + c0, 2 * inner + c1)
         return fused
 
     return _chunk
@@ -641,6 +715,7 @@ def _attend_group_streaming(
     """Track A2: one head group through `sol_attn_chunked` with Morton-before-QKV."""
     sol_tau, sol_aug = _resolve_sol_layer_params(sol_ctx, block_idx)
     va = vb = 0
+    phase = 0
     row_perm = inv_perm = None
     rel_fwd_tuple = sol_ctx.get("shift_rel_fwd")
     if block_idx is not None and rel_fwd_tuple is not None:
@@ -652,18 +727,20 @@ def _attend_group_streaming(
             row_perm = _a2_row_perm(sol_ctx, phase, fwd, va, vb, t)
             inv_perm = sol_ctx["shift_rel_inv"][phase]
 
+    rope_src = _a2_block_rope_src(sol_ctx, phase, rope_freqs, row_perm, t)
     scale = (128 ** -0.5) * float(attn_temp_scale) if attn_temp_scale != 1.0 else None
     return _seamkit_stream.run_morton_chunked_sol_attn(
         chunk_fn,
         t=int(t),
         h=int(h),
-        rope_freqs=rope_freqs,
+        rope_freqs=rope_src,
         qk_norm_weights=qk_norm_weights,
         row_perm=row_perm,
         inv_perm=inv_perm,
         va=va,
         vb=vb,
         tau=sol_tau,
+        topk_ratio=float(sol_ctx.get("topk_ratio", 0.0)),
         scale=scale,
         sink_blocks=sol_ctx["sink_blocks"],
         sink_q=sol_ctx["sink_q"],
@@ -678,6 +755,7 @@ def _attend_group_streaming(
             int(h),
         ),
         pass_counter=sol_ctx.get("_a2_pass_counter"),
+        rope_already_permuted=True,
     )
 
 
@@ -1958,12 +2036,15 @@ def _estimate_block_peak_bytes(
     if use_sol:
         ws = _sol_attn_workspace_bytes(s, group_heads, sol_token_aug)
         if sol_streaming:
-            # Track A2: only `O` + workspace + one `[M, 3*g*128]` chunk. Q/K/V are never
-            # materialised, so the `4x` term collapses to `1x + 3 chunks`.
+            # Track A2: live simultaneously are `O` + workspace + 1 fused chunk + 1 GEMM temp
+            # (`4 * width` bytes) + gathered `xq_c` (`hidden * chunk`) + permuted `rope_src` &
+            # `_packed_rope_fab` (`1536 * s` bytes). Never under-count on 8GB WDDM!
             chunk = max(64, min(s, int(sol_chunk_tokens)))
             grp = (
                 dtype_bytes * int(group_heads) * int(head_dim) * s
-                + 3 * dtype_bytes * int(group_heads) * int(head_dim) * chunk
+                + 4 * dtype_bytes * int(group_heads) * int(head_dim) * chunk
+                + int(hidden) * chunk
+                + 1536 * s
                 + ws
             )
         else:
@@ -2512,26 +2593,27 @@ def _run_chunked_attention_int8(
 
                 hs = 0
                 n_grp_total = len(group_sizes)
-                a2_on = _a2_ready(sol_ctx, rope_freqs)
+                a2_on = _a2_ready(sol_ctx, rope_freqs, block_idx=block_idx, dtype=dtype, head_dim=head_dim)
+
+                def _gemm_chunk(xq_c, xs_c, mid_c, r0, r1):
+                    buf = _int8_gemm_prequant(
+                        xq_c, xs_c, qkv_qdata[r0:r1], _slice_scale(qkv_scale, r0, r1),
+                        dtype, _slice_bias(b_qkv, r0, r1),
+                    )
+                    if mid_c is not None:
+                        torch.addmm(buf, mid_c, qkv_b_cat[r0:r1].t(), beta=1.0, alpha=1.0, out=buf)
+                    return buf
+
                 for g_idx, g in enumerate(group_sizes):
                     he = hs + g
                     c0, c1 = hs * head_dim, he * head_dim
                     if a2_on:
-                        def _rows_gemm(sel, r0, r1):
-                            xq_c = x_qdata[sel]
-                            xs_c = x_scale[sel]
-                            mid_c = None if qkv_mid is None else qkv_mid[sel]
-                            buf = _int8_gemm_prequant(
-                                xq_c, xs_c, qkv_qdata[r0:r1], _slice_scale(qkv_scale, r0, r1),
-                                dtype, _slice_bias(b_qkv, r0, r1),
-                            )
-                            if mid_c is not None:
-                                torch.addmm(buf, mid_c, qkv_b_cat[r0:r1].t(), beta=1.0, alpha=1.0, out=buf)
-                            return buf
-
                         o_g = _attend_group_streaming(
                             sol_ctx, block_idx, attn_temp_scale, rope_freqs, attn.q_norm.eps,
-                            (qw, kw), _make_qkv_chunk_fn(_rows_gemm, inner, c0, c1, g, head_dim, dtype, device),
+                            (qw, kw),
+                            _make_qkv_chunk_fn(
+                                x_qdata, x_scale, qkv_mid, _gemm_chunk, inner, c0, c1, g, head_dim, dtype, device
+                            ),
                             s, g, c0, dtype,
                         )
                     else:
@@ -2589,27 +2671,28 @@ def _run_chunked_attention_int8(
     group_sizes = _split_heads_even(heads, head_chunks, 0, head_dim)
     out = torch.empty((s, inner), dtype=dtype, device=device)
     out_nhd = out.view(1, s, heads, head_dim)
-    a2_on = _a2_ready(sol_ctx, rope_freqs)
+    a2_on = _a2_ready(sol_ctx, rope_freqs, block_idx=block_idx, dtype=dtype, head_dim=head_dim)
+
+    def _gemm_chunk_exact(xq_c, xs_c, mid_c, r0, r1):
+        buf = _int8_gemm_prequant(
+            xq_c, xs_c, qkv_qdata[r0:r1], _slice_scale(qkv_scale, r0, r1),
+            dtype, _slice_bias(b_qkv, r0, r1),
+        )
+        if mid_c is not None:
+            torch.addmm(buf, mid_c, qkv_b_cat[r0:r1].t(), beta=1.0, alpha=1.0, out=buf)
+        return buf
+
     hs = 0
     for g in group_sizes:
         he = hs + g
         c0, c1 = hs * head_dim, he * head_dim
         if a2_on:
-            def _rows_gemm(sel, r0, r1):
-                xq_c = x_qdata[sel]
-                xs_c = x_scale[sel]
-                mid_c = None if qkv_mid is None else qkv_mid[sel]
-                buf = _int8_gemm_prequant(
-                    xq_c, xs_c, qkv_qdata[r0:r1], _slice_scale(qkv_scale, r0, r1),
-                    dtype, _slice_bias(b_qkv, r0, r1),
-                )
-                if mid_c is not None:
-                    torch.addmm(buf, mid_c, qkv_b_cat[r0:r1].t(), beta=1.0, alpha=1.0, out=buf)
-                return buf
-
             out_nhd[:, :, hs:he] = _attend_group_streaming(
                 sol_ctx, block_idx, attn_temp_scale, rope_freqs, attn.q_norm.eps,
-                (qw, kw), _make_qkv_chunk_fn(_rows_gemm, inner, c0, c1, g, head_dim, dtype, device),
+                (qw, kw),
+                _make_qkv_chunk_fn(
+                    x_qdata, x_scale, qkv_mid, _gemm_chunk_exact, inner, c0, c1, g, head_dim, dtype, device
+                ),
                 s, g, c0, dtype,
             )
             hs = he
@@ -2993,7 +3076,7 @@ def _make_chunked_attn_forward(head_chunks: int, token_chunk: int, out_proj_mode
             sol_token_aug=_sol_ctx_max_aug(sol_ctx),
             dtype_bytes=x.element_size(),
             lora_rank_sum=lora_r_sa,
-            sol_streaming=_a2_enabled(sol_ctx),
+            sol_streaming=(_a2_enabled(sol_ctx) and not (sol_ctx.get("dense_blocks") if sol_ctx else ())),
             sol_chunk_tokens=int(sol_ctx.get("stream_chunk_tokens", 4096)) if sol_ctx else 4096,
         )
         block_idx = transformer_options.get("block_index") if isinstance(transformer_options, dict) else None
@@ -3051,23 +3134,24 @@ def _make_chunked_attn_forward(head_chunks: int, token_chunk: int, out_proj_mode
                 out = torch.empty((s, inner), dtype=dtype, device=device)
                 out_nhd = out.view(1, s, heads, head_dim)
                 hs = 0
-                a2_on = _a2_ready(sol_ctx, rope_freqs)
+                a2_on = _a2_ready(sol_ctx, rope_freqs, block_idx=block_idx, dtype=dtype, head_dim=head_dim)
+
+                def _gemm_chunk_sa(xq_c, xs_c, mid_c, r0, r1):
+                    buf = _int8_gemm_prequant(xq_c, xs_c, qkv_qdata[r0:r1], _sc(r0, r1), dtype, _bs(r0, r1))
+                    if mid_c is not None:
+                        torch.addmm(buf, mid_c, qkv_b_sa[r0:r1].t(), beta=1.0, alpha=1.0, out=buf)
+                    return buf
+
                 for g in _split_heads_even(heads, n_groups, 0, head_dim):
                     he = hs + g
                     c0, c1 = hs * head_dim, he * head_dim
                     if a2_on:
-                        def _rows_gemm(sel, r0, r1):
-                            xq_c = x_qdata[sel]
-                            xs_c = x_scale[sel]
-                            mid_c = None if qkv_mid is None else qkv_mid[sel]
-                            buf = _int8_gemm_prequant(xq_c, xs_c, qkv_qdata[r0:r1], _sc(r0, r1), dtype, _bs(r0, r1))
-                            if mid_c is not None:
-                                torch.addmm(buf, mid_c, qkv_b_sa[r0:r1].t(), beta=1.0, alpha=1.0, out=buf)
-                            return buf
-
                         out_nhd[:, :, hs:he] = _attend_group_streaming(
                             sol_ctx, block_idx, attn_temp_scale, rope_freqs, self.q_norm.eps,
-                            (qw, kw), _make_qkv_chunk_fn(_rows_gemm, inner, c0, c1, g, head_dim, dtype, device),
+                            (qw, kw),
+                            _make_qkv_chunk_fn(
+                                x_qdata, x_scale, qkv_mid, _gemm_chunk_sa, inner, c0, c1, g, head_dim, dtype, device
+                            ),
                             s, g, c0, dtype,
                         )
                         hs = he
@@ -3212,7 +3296,7 @@ def _make_chunked_block_forward(head_chunks: int, out_proj_mode: str, token_chun
             sol_token_aug=_sol_ctx_max_aug(sol_ctx),
             dtype_bytes=x.element_size(),
             lora_rank_sum=lora_rank_sum,
-            sol_streaming=_a2_enabled(sol_ctx),
+            sol_streaming=(_a2_enabled(sol_ctx) and not (sol_ctx.get("dense_blocks") if sol_ctx else ())),
             sol_chunk_tokens=int(sol_ctx.get("stream_chunk_tokens", 4096)) if sol_ctx else 4096,
         )
         out_merge = 1

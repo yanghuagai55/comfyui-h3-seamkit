@@ -167,7 +167,9 @@ def test_u_shape_contract_50_layers(schedule):
 
     taus = [t for t, _ in table]
     augs = [a for _, a in table]
-    # U shape: the middle spends less precision than both edges.
+    # Non-negative delta invariant: edge layers anchor at base_tau (never drop below tau0
+    # and slow down Pass-1); interior layers monotonically raise tau to buy speed.
+    assert all(t >= base_tau - 1e-9 for t in taus), f"edge layer dipped below base_tau: {taus}"
     assert max(taus[10:40]) > max(taus[:6]) + 0.1
     assert max(taus[10:40]) > max(taus[42:]) + 0.1
     # `aug_mid == 0` everywhere in the middle (this is the 276-553 MB workspace saving).
@@ -185,10 +187,10 @@ def test_u_shape_band_boundaries_match_roadmap():
     assert bands[40:42] == ["trans_b"] * 2
     assert bands[42:50] == ["tail"] * 8
 
-    # Reference deltas straight from the roadmap table.
+    # Non-negative deltas: edges stay at baseline (0.00), interior ramps upward.
     for schedule, head_d, trans_d, mid_d in (
-        ("u_shape_balanced", -0.10, +0.05, +0.25),
-        ("u_shape_fast", -0.05, +0.15, +0.35),
+        ("u_shape_balanced", 0.00, +0.10, +0.25),
+        ("u_shape_fast", 0.00, +0.20, +0.40),
     ):
         for idx, d_tau in ((0, head_d), (6, trans_d), (10, mid_d), (41, trans_d), (49, head_d)):
             tau, _ = sol_schedule.resolve_layer_sol_params(idx, 50, 1.3, 64, schedule)
@@ -263,10 +265,10 @@ def test_sol_ctx_wiring_in_chunked_sage():
     )
     assert ctx["layer_schedule"] == "u_shape_balanced" and ctx["num_blocks"] == 50
     assert ctx["layer_schedule_active"] is True
-    assert cs._resolve_sol_layer_params(ctx, 0) == (1.2, 64)
-    assert cs._resolve_sol_layer_params(ctx, 7) == (1.35, 0)
+    assert cs._resolve_sol_layer_params(ctx, 0) == (1.3, 64)
+    assert cs._resolve_sol_layer_params(ctx, 7) == (1.4, 0)
     assert cs._resolve_sol_layer_params(ctx, 25) == (1.55, 0)
-    assert cs._resolve_sol_layer_params(ctx, 45) == (1.2, 64)
+    assert cs._resolve_sol_layer_params(ctx, 45) == (1.3, 64)
     # Unknown block index (KJ LowVRAM path may omit `block_index`) must not crash.
     assert cs._resolve_sol_layer_params(ctx, None) == (1.3, 64)
     # VRAM planner input stays at the stock worst case.

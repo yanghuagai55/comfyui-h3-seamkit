@@ -44,7 +44,7 @@ _SOL_ATTN_REQUIRED: tuple[str, ...] = (
 )
 _SOL_ATTN_CHUNKED_REQUIRED: tuple[str, ...] = (
     "qkv_chunks", "t", "h", "rope_freqs", "qk_norm_weights", "kmean", "vscale",
-    "tau", "scale", "sink_blocks", "sink_q", "tail", "token_aug",
+    "tau", "topk_ratio", "scale", "sink_blocks", "sink_q", "tail", "token_aug",
 )
 _SOL_PLAN_REQUIRED: tuple[str, ...] = ("total",)
 _W4A8_REQUIRED: tuple[str, ...] = ("x", "qdata", "s_rel", "s_channel", "bias")

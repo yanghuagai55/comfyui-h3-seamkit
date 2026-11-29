@@ -165,25 +165,48 @@ def test_probe_sol_chunked_support():
 
 def test_stats_cache_lifecycle():
     cache = stream_mod.StreamStatsCache()
-    sig = stream_mod.stats_signature(16384, 128, 16384, "cuda:0")
+    sig_pos = stream_mod.stats_signature(45283, 1280, 45283, "cuda:0", cond_tag="[0]")
+    sig_neg = stream_mod.stats_signature(41000, 64, 41000, "cuda:0", cond_tag="[1]")
 
-    assert cache.sync(sig, 0.9) is True  # first sync always (re)initialises
+    # Step 1 CFG: cond and uncond each initialize their own slot once without wiping each other
+    assert cache.sync(sig_pos, 0.9) is True
     cache.put((0, 0, 8), torch.zeros(8, 128), torch.ones(8, 128))
     assert len(cache) == 1 and cache.resets == 1
 
-    # Same layout, sigma decreasing -> keep (this is the normal denoise direction)
-    assert cache.sync(sig, 0.8) is False
-    assert cache.get((0, 0, 8)) is not None and cache.hits == 1
+    assert cache.sync(sig_neg, 0.9) is True
+    cache.put((0, 0, 8), torch.full((8, 128), 2.0), torch.full((8, 128), 3.0))
+    assert len(cache) == 1 and cache.resets == 2
 
-    # Sigma climbing again -> new pass / restart, scales must not leak
-    assert cache.sync(sig, 0.95) is True
-    assert len(cache) == 0
+    # Step 2 CFG (sigma decreasing): BOTH cond and uncond hit warm cache (zero bootstrap thrash!)
+    assert cache.sync(sig_pos, 0.7) is False
+    hit_pos = cache.get((0, 0, 8))
+    assert hit_pos is not None and float(hit_pos[0][0, 0]) == 0.0
 
-    cache.put((0, 0, 8), torch.zeros(8, 128), torch.ones(8, 128))
-    # Resolution change -> clear
+    assert cache.sync(sig_neg, 0.7) is False
+    hit_neg = cache.get((0, 0, 8))
+    assert hit_neg is not None and float(hit_neg[0][0, 0]) == 2.0
+    assert cache.hits == 2 and cache.resets == 2
+
+    # Sigma climbing again on pos -> clears ONLY pos slot, leaves neg slot intact until neg climbs
+    assert cache.sync(sig_pos, 0.95) is True
+    assert len(cache) == 0 and cache.get((0, 0, 8)) is None and cache.misses >= 1
+
+    # Resolution change -> new empty slot
     assert cache.sync(stream_mod.stats_signature(8192, 0, 8192, "cuda:0"), 0.5) is True
     assert len(cache) == 0
-    assert cache.get((0, 0, 8)) is None and cache.misses >= 1
+
+
+def test_gather_rope_rows_t1_and_6d_safe():
+    """`_gather_rope_rows` must pick dim=1 for H3 `[1, T, 1, 48, 2, 2]` even when T == 1."""
+    rope_t1 = torch.randn(1, 1, 1, 48, 2, 2)
+    perm_t1 = torch.tensor([0], dtype=torch.int64)
+    got = stream_mod._gather_rope_rows(rope_t1, perm_t1, 1)
+    assert got.shape == rope_t1.shape and torch.equal(got, rope_t1)
+
+    rope_t8 = torch.randn(1, 8, 1, 48, 2, 2)
+    perm_t8 = torch.tensor([7, 6, 5, 4, 3, 2, 1, 0], dtype=torch.int64)
+    got8 = stream_mod._gather_rope_rows(rope_t8, perm_t8, 8)
+    assert torch.equal(got8, rope_t8[:, perm_t8])
 
 
 def test_row_perm_is_identity_outside_video_span():
@@ -204,13 +227,22 @@ def test_row_perm_is_identity_outside_video_span():
 
 
 def test_a2_gating_helpers():
+    rope = torch.zeros(1, 4, 1, 48, 2, 2)
     assert cs._a2_enabled(None) is False
     assert cs._a2_enabled({}) is False
     assert cs._a2_enabled({"streaming": True}) is True
     # `sol_attn_chunked` fuses RoPE, so a missing table must not enable A2
     assert cs._a2_ready({"streaming": True}, None) is False
-    assert cs._a2_ready({"streaming": True}, torch.zeros(1, 4, 1, 48, 2, 2)) is True
-    assert cs._a2_ready({"streaming": False}, torch.zeros(1, 4, 1, 48, 2, 2)) is False
+    assert cs._a2_ready({"streaming": True}, rope) is True
+    assert cs._a2_ready({"streaming": False}, rope) is False
+    # `sol_dense_blocks` MUST bypass A2 streaming so dense blocks truly run dense SageAttention!
+    ctx_dense = {"streaming": True, "dense_blocks": frozenset({48, 49})}
+    assert cs._a2_ready(ctx_dense, rope, block_idx=10) is True
+    assert cs._a2_ready(ctx_dense, rope, block_idx=48) is False
+    assert cs._a2_ready(ctx_dense, rope, block_idx=49) is False
+    # Dtype & head_dim guards
+    assert cs._a2_ready(ctx_dense, rope, block_idx=10, dtype=torch.float32) is False
+    assert cs._a2_ready(ctx_dense, rope, block_idx=10, dtype=torch.bfloat16, head_dim=64) is False
 
 
 def test_sol_ctx_carries_streaming_state():
@@ -233,14 +265,28 @@ def test_sol_ctx_carries_streaming_state():
         "sol_streaming": True,
         "sol_stream_stats": cache,
     }
-    ctx, _ = cs._build_sol_context(layout, layout.seq_len, cfg, {"sigmas": torch.tensor([0.6])})
+    # Default MIN_STREAMING_TOKENS (65536) keeps short sequences (like 45k Pass-1) off streaming
+    ctx_short, _ = cs._build_sol_context(layout, layout.seq_len, cfg, {"sigmas": torch.tensor([0.6])})
+    assert ctx_short["streaming"] is False
+    assert cache.resets == 0
+
+    # Explicit min_tokens=0 arms streaming and syncs with `(seq_len, va, vb, dev, cond_tag)`
+    ctx, _ = cs._build_sol_context(
+        layout,
+        layout.seq_len,
+        dict(cfg, sol_stream_min_tokens=0),
+        {"sigmas": torch.tensor([0.6]), "cond_or_uncond": [0]},
+    )
     assert ctx["streaming"] is True
     assert ctx["stream_stats"] is cache
     assert ctx["stream_chunk_tokens"] == stream_mod.DEFAULT_CHUNK_TOKENS
     assert cache.resets == 1, "one sync per step"
 
     ctx_off, _ = cs._build_sol_context(
-        layout, layout.seq_len, dict(cfg, sol_streaming=False), {"sigmas": torch.tensor([0.6])}
+        layout,
+        layout.seq_len,
+        dict(cfg, sol_streaming=False, sol_stream_min_tokens=0),
+        {"sigmas": torch.tensor([0.6])},
     )
     assert ctx_off["streaming"] is False
 
@@ -255,9 +301,9 @@ def test_vram_plan_shrinks_under_streaming():
     )
     assert str_attn < base_attn, "streaming estimate must be lower"
     assert str_mlp == base_mlp, "MLP estimate must not move"
-    # q,k,v are 3 x [S, g, 128] bf16 = 3 x 0.44 GiB at this shape; a 4096 chunk is 3 x 0.05 GiB
+    # Honest accounting includes fused+temp chunk, xq_c, and permuted rope_src + fab (~1.05 GiB net saved at 10s)
     saved_gib = (base_attn - str_attn) / 1024 ** 3
-    assert saved_gib > 1.2, f"expected >1.2 GiB modelled saving, got {saved_gib:.2f}"
+    assert saved_gib > 1.0, f"expected >1.0 GiB modelled saving, got {saved_gib:.2f}"
 
 
 # ---------------------------------------------------------------------------
@@ -712,6 +758,7 @@ if __name__ == "__main__":
 
     _run(test_probe_sol_chunked_support)
     _run(test_stats_cache_lifecycle)
+    _run(test_gather_rope_rows_t1_and_6d_safe)
     _run(test_row_perm_is_identity_outside_video_span)
     _run(test_a2_gating_helpers)
     _run(test_sol_ctx_carries_streaming_state)
