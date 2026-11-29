@@ -928,6 +928,9 @@ if [ -L "${HIST_CACHE}" ] || [ ! -e "${HIST_CACHE}" ]; then
 else
   log "[legacy] 使用现有真实目录 ${HIST_CACHE}"
 fi
+# 新实例上 Stage 2 可能被跳过：无条件按 manifest 补回云端 veo 教师（幂等）
+python3 "${HELPER}" sync-teachers "${TEACHER_CACHE_NEW}" /tmp/v3_veo_uploaded.txt >>"${MAIN_LOG}" 2>&1 \
+  || log "[WARN] veo 教师同步失败，使用本地缓存"
 
 # 组装训练池：历史 87 条 + 新 veo 教师
 for f in "${TEACHER_CACHE_NEW}"/v3veo_*.pt; do
