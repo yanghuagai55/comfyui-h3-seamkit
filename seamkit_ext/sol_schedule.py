@@ -24,6 +24,18 @@ The roadmap's "transition = ``min(32, a0)``" row therefore *cannot* be emitted v
 We floor it to the 64-grid, i.e. transition layers land on **0** (the only legal value
 below 64). :func:`align_token_aug` is the single place that enforces this, and every
 return path is asserted by `tests/test_track_a1_sol_schedule.py`.
+
+Why floor (0) rather than ceil (64) — measured on this box, T=65,536 / h=14 / BF16:
+
+    transition (tau=1.35)   per-layer   cos vs base(tau=1.30, aug=64)
+    aug = 0                  39.3 ms     0.997911
+    aug = 64                 55.3 ms     0.999908
+
+`aug=64` costs **+40.7%** on those 6 blocks for `+0.0020` cos, and buys nothing in VRAM
+because the step peak is pinned by the 14 edge layers that keep `aug0`. Flooring is worth
+~4.5% of total Sol-Attn time (≈1.6% end-to-end at 10s, where attention is ~36% of a step).
+These are single-layer synthetic-tensor numbers: real-video A/B is still the gate before
+anyone should trust the schedule on a shipped workflow.
 """
 
 from __future__ import annotations
