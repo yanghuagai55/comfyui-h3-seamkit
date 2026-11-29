@@ -85,6 +85,28 @@ except Exception:
     _ck = None
     _ck_cuda = None
 
+# Zero-intrusion external acceleration layer (never touches site-packages/comfy_kitchen).
+try:
+    from . import seamkit_ext as _seamkit
+    from .seamkit_ext import capability as _seamkit_cap
+    from .seamkit_ext.sol_schedule import (
+        VALID_SOL_SCHEDULES as _VALID_SOL_SCHEDULES,
+        align_token_aug as _align_token_aug,
+        describe_schedule as _describe_sol_schedule,
+        max_layer_token_aug as _max_layer_token_aug,
+        resolve_layer_sol_params as _resolve_layer_sol_params,
+    )
+except ImportError:  # flat import (standalone scripts / tests loading chunked_sage.py directly)
+    import seamkit_ext as _seamkit  # type: ignore[no-redef]
+    from seamkit_ext import capability as _seamkit_cap  # type: ignore[no-redef]
+    from seamkit_ext.sol_schedule import (  # type: ignore[no-redef]
+        VALID_SOL_SCHEDULES as _VALID_SOL_SCHEDULES,
+        align_token_aug as _align_token_aug,
+        describe_schedule as _describe_sol_schedule,
+        max_layer_token_aug as _max_layer_token_aug,
+        resolve_layer_sol_params as _resolve_layer_sol_params,
+    )
+
 try:
     import triton
     import triton.language as tl
@@ -443,10 +465,15 @@ def _build_sol_context(layout, seq_len: int, sol_cfg: dict, transformer_options:
     sol_ctx = {
         "tau": eff_tau,
         "topk_ratio": float(sol_cfg.get("sol_topk_ratio", 0.0)),
-        "token_aug": eff_aug,
+        "token_aug": _align_token_aug(eff_aug),
         "sink_blocks": sink_blocks,
         "sink_q": sink_q,
         "dense_blocks": eff_dense,
+        # Track A1 layer schedule. `layer_schedule_active` is False on the Tight-Sol low-sigma
+        # refinement step: there we want maximum precision everywhere, not a U shape.
+        "layer_schedule": str(sol_cfg.get("sol_layer_schedule", "uniform") or "uniform"),
+        "num_blocks": int(sol_cfg.get("num_blocks", 0) or 0),
+        "layer_schedule_active": not use_tight_low_sigma,
     }
     return sol_ctx, morton_info
 
@@ -464,6 +491,65 @@ def _build_split_band_rope_scale(rope_hf_scale: float, n_freq: int, device: torc
     if n_freq > 7:
         g[7] = 1.0 + (s - 1.0) * 0.25
     return g
+
+
+_SOL_SCHEDULE_WARNED: set[str] = set()
+
+
+def _resolve_sol_layer_params(sol_ctx: dict, block_idx: int | None) -> tuple[float, int]:
+    """Per-layer `(tau, token_aug)` for Track A1; always returns a legal `token_aug`.
+
+    Single source of truth for the schedule lookup so that all four `_attend_group` call
+    sites (streaming/exact x block/attn forward) stay in sync.
+    """
+    try:
+        base_tau = float(sol_ctx.get("tau", 1.3))
+        base_aug = int(sol_ctx.get("token_aug", 64))
+    except (TypeError, ValueError):  # never let a malformed ctx break the sampling loop
+        base_tau, base_aug = 1.3, 64
+    schedule = str(sol_ctx.get("layer_schedule", "uniform") or "uniform")
+    if (
+        schedule == "uniform"
+        or block_idx is None
+        or not sol_ctx.get("layer_schedule_active", True)
+    ):
+        return base_tau, _align_token_aug(base_aug)
+    try:
+        return _resolve_layer_sol_params(
+            int(block_idx),
+            int(sol_ctx.get("num_blocks", 0) or 0),
+            base_tau,
+            base_aug,
+            schedule,
+        )
+    except Exception as exc:  # Probe-Before-Use: never break the sampling loop
+        if schedule not in _SOL_SCHEDULE_WARNED:
+            _SOL_SCHEDULE_WARNED.add(schedule)
+            logger.warning(
+                "sol_layer_schedule=%s failed (%s: %s); falling back to uniform Sol-Attn",
+                schedule,
+                type(exc).__name__,
+                exc,
+            )
+        return base_tau, _align_token_aug(base_aug)
+
+
+def _sol_ctx_max_aug(sol_ctx: dict | None) -> int:
+    """Worst-case `token_aug` across all layers for the VRAM planner.
+
+    A U shape keeps the base value at the edges and only lowers the middle, so this is
+    always `<= base` — the estimate never grows, it just stays honest.
+    """
+    if not sol_ctx:
+        return 64
+    try:
+        return _max_layer_token_aug(
+            int(sol_ctx.get("num_blocks", 0) or 0),
+            int(sol_ctx.get("token_aug", 64)),
+            str(sol_ctx.get("layer_schedule", "uniform") or "uniform"),
+        )
+    except Exception:
+        return _align_token_aug(sol_ctx.get("token_aug", 64))
 
 
 def _attend_group(
@@ -500,17 +586,18 @@ def _attend_group(
                     _permute_nhd_span_inplace(k_g, shift_va, shift_vb, rel_fwd)
                     _permute_nhd_span_inplace(v_g, shift_va, shift_vb, rel_fwd)
         sol_scale = (q_g.shape[-1] ** -0.5) * float(attn_temp_scale) if attn_temp_scale != 1.0 else None
+        sol_tau, sol_aug = _resolve_sol_layer_params(sol_ctx, block_idx)
         o_g = _ck.sol_attn(
             q_g,
             k_g,
             v_g,
-            tau=sol_ctx["tau"],
+            tau=sol_tau,
             scale=sol_scale,
             topk_ratio=sol_ctx["topk_ratio"],
             sink_blocks=list(sol_ctx["sink_blocks"]),
             sink_q=list(sol_ctx["sink_q"]),
             tail=True,
-            token_aug=sol_ctx["token_aug"],
+            token_aug=sol_aug,
         )
         del q_g, k_g, v_g
         if shift_inv is not None:
@@ -2711,7 +2798,7 @@ def _make_chunked_attn_forward(head_chunks: int, token_chunk: int, out_proj_mode
             n_groups, token_chunk, out_proj_mode, s, heads, device,
             hidden=int(x.shape[1]), head_dim=head_dim,
             use_sol=(sol_ctx is not None),
-            sol_token_aug=int(sol_ctx["token_aug"]) if sol_ctx is not None else 64,
+            sol_token_aug=_sol_ctx_max_aug(sol_ctx),
             dtype_bytes=x.element_size(),
             lora_rank_sum=lora_r_sa,
         )
@@ -2910,7 +2997,7 @@ def _make_chunked_block_forward(head_chunks: int, out_proj_mode: str, token_chun
             ffn=ffn_dim,
             device=device,
             use_sol=(sol_ctx is not None),
-            sol_token_aug=int(sol_ctx["token_aug"]) if sol_ctx is not None else 64,
+            sol_token_aug=_sol_ctx_max_aug(sol_ctx),
             dtype_bytes=x.element_size(),
             lora_rank_sum=lora_rank_sum,
         )
@@ -3253,6 +3340,31 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                         "• legacy：原版拼接 BF16 旁路。"
                     ),
                 ),
+                io.Combo.Input(
+                    "seamkit_accel_profile",
+                    options=list(_seamkit.PROFILES),
+                    default=_seamkit.DEFAULT_PROFILE,
+                    tooltip=(
+                        "SeamKit 外接加速层总档位（零侵入，环境变量 H3_SEAMKIT_PATCH=0 可一键全关）：\n"
+                        "• off：不启用任何 seamkit_ext 加速（旧工作流逐比特不变）；\n"
+                        "• safe：Track A1 分层 U 型调度 + 上游签名/数值探针（探针不过自动回退稠密）；\n"
+                        "• fast：safe + Track A2 Morton-Before-QKV 流式引擎（Sprint 2 起生效）；\n"
+                        "• extreme：fast + Track A3 Route3 β 守恒压缩 / A4 Radial 稀疏（Sprint 4 起生效）。\n"
+                        "Sprint 1 仅实现 safe 档的 A1 分层调度，fast/extreme 当前等价于 safe。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "sol_layer_schedule",
+                    options=list(_VALID_SOL_SCHEDULES),
+                    default="uniform",
+                    tooltip=(
+                        "Sol-Attn 逐层 (tau, token_aug) 调度（仅 sol_attn_sparse + 非 off 档生效）：\n"
+                        "• uniform：所有层用节点上的 sol_tau / sol_token_aug（与改动前逐比特一致）；\n"
+                        "• u_shape_balanced：首尾 6/8 层 tau-0.10 保精度，中段 30 层 tau+0.25 且 token_aug=0（省 276-553MB 工作区）；\n"
+                        "• u_shape_fast：首尾 tau-0.05，中段 tau+0.35 且 token_aug=0。\n"
+                        "token_aug 恒按 64 对齐；过渡层 min(32,a) 因 sol_attn 校验只能落在 0。"
+                    ),
+                ),
             ],
             outputs=[
                 io.Model.Output(display_name="model"),
@@ -3280,6 +3392,8 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
         attn_temp_scale: float = 1.0,
         sol_low_sigma_tau: float = 0.0,
         lora_fast_mode: str = "auto",
+        seamkit_accel_profile: str = _seamkit.DEFAULT_PROFILE,
+        sol_layer_schedule: str = "uniform",
     ) -> io.NodeOutput:
         if _cuda_archs is None:
             raise RuntimeError(
@@ -3305,6 +3419,33 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
         head_chunks = max(0, min(int(head_chunks), int(blocks[0].attn.heads)))
         token_chunk_size = max(1024, int(token_chunk_size))
         eff_attn_mode = str(attention_mode)
+
+        # --- SeamKit external acceleration layer (zero-intrusion, Probe-Before-Use) -------
+        # Priority: H3_SEAMKIT_PATCH=0  >  seamkit_accel_profile  >  seamkit_ext.set_enabled().
+        requested_profile = _seamkit.normalize_profile(seamkit_accel_profile)
+        eff_profile = _seamkit.resolve_profile(requested_profile)
+        caps = None
+        if eff_profile == "off":
+            if requested_profile != "off":
+                logger.warning(
+                    "seamkit_accel_profile=%s ignored: H3_SEAMKIT_PATCH=0 (stock path)",
+                    requested_profile,
+                )
+        else:
+            caps = _seamkit_cap.get_capabilities()
+            if caps.sol_attn.status == "missing" and eff_attn_mode == "sol_attn_sparse":
+                logger.warning(
+                    "seamkit: upstream sol_attn incompatible (%s); falling back to dense_sage",
+                    caps.sol_attn.note or list(caps.sol_attn.missing),
+                )
+                eff_attn_mode = "dense_sage"
+
+        eff_schedule = str(sol_layer_schedule or "uniform").strip().lower()
+        if eff_schedule not in _VALID_SOL_SCHEDULES:
+            eff_schedule = "uniform"
+        if eff_profile == "off" or eff_attn_mode != "sol_attn_sparse":
+            eff_schedule = "uniform"
+
         if eff_attn_mode == "sol_attn_sparse" and not _sol_attn_available:
             logger.warning(
                 "MiniMaxH3ChunkedSageAttentionPatch: comfy_kitchen.sol_attn unavailable; "
@@ -3317,7 +3458,21 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
         sol_low_sigma_dense_set = sol_dense_set | frozenset(
             list(range(min(3, n_blk))) + list(range(max(0, n_blk - 3), n_blk))
         )
-        sol_token_aug = max(0, min(256, (int(sol_token_aug) // 64) * 64))
+        sol_token_aug = _align_token_aug(sol_token_aug)
+
+        # First-call numeric self-test: catches a rebuilt `_C` whose *semantics* drifted
+        # (signature probes cannot see that). Failure only downgrades this run, never raises.
+        if eff_profile != "off" and eff_attn_mode == "sol_attn_sparse" and _sol_attn_available:
+            selftest = _seamkit_cap.numeric_selftest()
+            if not _seamkit_cap.sol_trusted():
+                logger.warning(
+                    "seamkit: sol_attn numeric self-test failed (cos=%s rel_l2=%s); using dense_sage",
+                    selftest.get("cos"),
+                    selftest.get("rel_l2"),
+                )
+                eff_attn_mode = "dense_sage"
+                eff_schedule = "uniform"
+
         sol_cfg = {
             "attention_mode": eff_attn_mode,
             "sol_tau": float(sol_tau),
@@ -3332,6 +3487,8 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             "sol_low_sigma_dense_blocks_set": sol_low_sigma_dense_set,
             "sol_max_sigma": float(sol_max_sigma),
             "sol_min_sigma": float(sol_min_sigma),
+            "sol_layer_schedule": eff_schedule,
+            "num_blocks": int(n_blk),
         }
 
         # Offload upstream INT8-linear standard LoRA patches from `m.patches` to exact BF16
@@ -3498,12 +3655,23 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             "arch": _cuda_archs[0] if _cuda_archs else "unknown",
             "sageplus_sm89": _sageplus_sm89_available,
             "sol_attn_available": _sol_attn_available,
+            "seamkit_accel_profile": eff_profile,
+            "seamkit_accel_profile_requested": requested_profile,
+            "sol_layer_schedule": eff_schedule,
+            "seamkit_capabilities": caps.as_dict() if caps is not None else None,
         }
 
         _rope_str = ""
         if float(rope_hf_scale) != 1.0 or float(attn_temp_scale) != 1.0:
             _rope_str = f" | rope_hf={float(rope_hf_scale):.2f} temp={float(attn_temp_scale):.2f}"
         _low_str = f", low_tau={float(sol_low_sigma_tau):.2f}" if float(sol_low_sigma_tau) > 0.0 else ""
+        _accel_str = f" | accel={eff_profile}"
+        if eff_schedule != "uniform" and eff_attn_mode == "sol_attn_sparse":
+            _bands = _describe_sol_schedule(n_blk, float(sol_tau), sol_token_aug, eff_schedule)
+            _band_str = " ".join(
+                f"{b['band']}[{b['start']}-{b['end'] - 1}]:t{b['tau']:.2f}/a{b['token_aug']}" for b in _bands
+            )
+            _accel_str += f" ({eff_schedule}: {_band_str})"
         print(
             f"[SeamKit] ChunkedSage: {len(blocks)} blocks | hc={head_chunks} "
             f"out_proj={out_proj_mode} attn={eff_attn_mode}"
@@ -3512,19 +3680,23 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                 if eff_attn_mode == "sol_attn_sparse"
                 else ""
             )
-            + f" | bf16_lora={len(static_loras)}/200{_rope_str}",
+            + f" | bf16_lora={len(static_loras)}/200{_rope_str}{_accel_str}",
             flush=True,
         )
+        if caps is not None:
+            print(f"[SeamKit] capability: {caps.summary_line()}", flush=True)
         logger.info(
             "Applied MiniMaxH3ChunkedSageAttentionPatch (%d blocks, head_chunks=%d, "
-            "out_proj_mode=%s, attn=%s, tau=%.2f, aug=%d, sink=%s, token_chunk=%d, "
-            "chunk_io=%s, lora_side_branch=%d, arch=%s, sageplus=%s)",
+            "out_proj_mode=%s, attn=%s, tau=%.2f, aug=%d, schedule=%s, accel=%s, sink=%s, "
+            "token_chunk=%d, chunk_io=%s, lora_side_branch=%d, arch=%s, sageplus=%s)",
             len(blocks),
             head_chunks,
             out_proj_mode,
             eff_attn_mode,
             float(sol_tau),
             sol_token_aug,
+            eff_schedule,
+            eff_profile,
             sol_sink_mode,
             token_chunk_size,
             chunk_io_layers,
