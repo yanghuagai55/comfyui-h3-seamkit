@@ -353,6 +353,62 @@ def test_streaming_matches_full_path():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_phase0_identity_perm_and_ragged_tail():
+    """Phase 0 (`shift_rel_fwd[0] is None`) with a T that is not 64-aligned.
+
+    A real 10s single-window run uses `S = 45,283`, so the identity phase and a ragged
+    final chunk are the *first* thing the kernel sees — not an edge case. Both were
+    missing from the earlier suite, and the identity phase shipped a full-length
+    "chunk" that surfaced as `chunk starts must be 64-aligned` inside comfy_kitchen.
+    """
+    _require_cuda()
+    dev = torch.device("cuda")
+    t, g, dim, dim_in, chunk_tokens = 1000, 2, 128, 256, 512
+    import comfy_kitchen as ck
+
+    x = _correlated_input(t, dim_in, 32, seed=61)
+    gen = torch.Generator(device=dev).manual_seed(62)
+    w = torch.randn(3 * g * dim, dim_in, device=dev, generator=gen, dtype=torch.bfloat16) * 0.05
+    qw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    kw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    rope = _rope_table(t, seed=63)
+
+    qkv = x @ w.t()
+    q, k, v = qkv.split(g * dim, dim=-1)
+    q = q.view(1, t, g, dim).contiguous()
+    k = k.view(1, t, g, dim).contiguous()
+    v = v.view(1, t, g, dim).contiguous()
+    ck.rms_rope_split_half_(q, k, rope, qw, kw, epsilon=1e-5, rot_dim=96)
+    o_a = ck.sol_attn(q, k, v, tau=1.3, tail=True, token_aug=0)
+    del q, k, v, qkv
+
+    spans: list[tuple[int, int, int | None]] = []
+
+    def chunk_fn(rows, t0, t1):
+        spans.append((t0, t1, None if rows is None else int(rows.numel())))
+        xs = x[t0:t1] if rows is None else x.index_select(0, rows)
+        return xs @ w.t()
+
+    o_b = stream_mod.run_morton_chunked_sol_attn(
+        chunk_fn, t=t, h=g, rope_freqs=rope, qk_norm_weights=(qw, kw),
+        row_perm=None, inv_perm=None, va=0, vb=t,
+        tau=1.3, rope_eps=1e-5, token_aug=0, chunk_tokens=chunk_tokens,
+    )
+
+    # bootstrap runs the producer twice, so the span list repeats
+    assert len(spans) == 4, f"expected 2 passes x 2 chunks, got {spans}"
+    assert spans[:2] == [(0, 512, None), (512, 1000, None)], f"bad chunking: {spans[:2]}"
+    assert sum(b - a for a, b, _ in spans[:2]) == t
+
+    cos, rel = _cos(o_a, o_b), _rel(o_a, o_b)
+    print(f"\n[Track A2] phase0 ragged T={t}: spans={spans[:2]} cos={cos:.6f} rel={rel:.5f}")
+    assert cos >= 0.9985, f"phase-0 streaming diverged: cos={cos:.6f}"
+    assert rel <= 0.03, f"phase-0 streaming rel_l2={rel:.5f}"
+    del o_a, o_b, x
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_streaming_is_no_worse_than_stock_against_dense():
     """Both are approximations; streaming must not be the *worse* one."""
     _require_cuda()
@@ -593,7 +649,7 @@ def test_block_forward_streaming_matches_stock():
     cache = stream_mod.StreamStatsCache()
     passes = {"passes": 0}
 
-    def _run(streaming: bool):
+    def _run(streaming: bool, block_index: int):
         ctx = dict(base_ctx)
         ctx.update(
             layer_schedule="uniform",
@@ -606,22 +662,33 @@ def test_block_forward_streaming_matches_stock():
         )
         return block(
             x0.clone(), t_emb, mod_segs, rope,
-            transformer_options={"_chunked_sage_sol_ctx": ctx, "block_index": 1, "sigmas": torch.tensor([0.4])},
+            transformer_options={
+                "_chunked_sage_sol_ctx": ctx,
+                "block_index": block_index,
+                "sigmas": torch.tensor([0.4]),
+            },
         )
 
-    with torch.inference_mode():
-        out_stock = _run(False)
-        assert passes["passes"] == 0, "stock path must not touch the streaming engine"
-        cache.clear()
-        out_stream = _run(True)
-        # 14 head groups x 2 passes (cold bootstrap) — proves the branch really ran.
-        assert passes["passes"] == 28, f"expected 14 groups x 2 passes, got {passes['passes']}"
+    # block_index 0 is the identity phase (`shift_rel_fwd[0] is None`), 1 is a real
+    # Morton phase — both must reach the streaming branch and agree with the stock path.
+    for bidx in (0, 1):
+        with torch.inference_mode():
+            passes["passes"] = 0
+            cache.clear()
+            out_stock = _run(False, bidx)
+            assert passes["passes"] == 0, "stock path must not touch the streaming engine"
+            out_stream = _run(True, bidx)
+            # 14 head groups x 2 passes (cold bootstrap) — proves the branch really ran.
+            assert passes["passes"] == 28, f"block {bidx}: expected 14 groups x 2 passes, got {passes['passes']}"
 
-    cos, rel = _cos(out_stream, out_stock), _rel(out_stream, out_stock)
-    print(f"\n[Track A2] block.0 S={s}: cos={cos:.6f} rel_l2={rel:.5f}")
-    assert cos >= 0.999, f"A2 wiring changed the block output: cos={cos:.6f}"
-    assert rel <= 0.03, f"A2 wiring rel_l2={rel:.5f}"
-    del out_stock, out_stream, block, x0
+        cos, rel = _cos(out_stream, out_stock), _rel(out_stream, out_stock)
+        phase = "identity" if bidx % 4 == 0 else "morton"
+        print(f"\n[Track A2] block.0 S={s} block_index={bidx} ({phase}): cos={cos:.6f} rel_l2={rel:.5f}")
+        assert cos >= 0.999, f"block {bidx} A2 wiring changed the output: cos={cos:.6f}"
+        assert rel <= 0.03, f"block {bidx} A2 wiring rel_l2={rel:.5f}"
+        del out_stock, out_stream
+
+    del block, x0
     torch.cuda.empty_cache()
 
 
@@ -651,6 +718,7 @@ if __name__ == "__main__":
     _run(test_vram_plan_shrinks_under_streaming)
     _run_cuda(test_permutation_exchange_is_exact)
     _run_cuda(test_streaming_matches_full_path)
+    _run_cuda(test_phase0_identity_perm_and_ragged_tail)
     _run_cuda(test_streaming_is_no_worse_than_stock_against_dense)
     _run_cuda(test_second_step_is_single_pass)
     _run_cuda(test_peak_memory_drops_at_least_35_percent)

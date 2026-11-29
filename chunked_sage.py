@@ -601,18 +601,21 @@ def _a2_row_perm(sol_ctx: dict, phase: int, fwd: torch.Tensor, va: int, vb: int,
 
 
 def _make_qkv_chunk_fn(gemm, inner: int, c0: int, c1: int, g: int, head_dim: int, dtype, device):
-    """Build `(rows, t0, t1) -> [m, 3*g*128]` from a row-aware QKV slice GEMM.
+    """Build `(rows, t0, t1) -> [t1-t0, 3*g*128]` from a row-aware QKV slice GEMM.
 
-    `gemm(rows, r0, r1)` must gather `rows` (or slice `[t0:t1]` when `None`) and return
-    `[m, r1-r0]` **with the LoRA side-branch already added** — that is exactly the
-    `X[P_φ] · W_qkv^T` the permutation-exchange theorem is stated for.
+    `gemm(sel, r0, r1)` receives **one** row selector and must return `[len(sel), r1-r0]`
+    with the LoRA side-branch already added. `sel` is a global gather index when the
+    phase permutation is non-identity, or `slice(t0, t1)` when it is the identity
+    (`shift_rel_fwd[phase] is None`, true for every 4th block). Normalising to a single
+    selector here is what keeps a chunk from ever covering more rows than it declares.
     """
     width = int(g) * int(head_dim)
 
     def _chunk(rows, t0: int, t1: int) -> torch.Tensor:
-        q = gemm(rows, c0, c1)
-        k = gemm(rows, inner + c0, inner + c1)
-        v = gemm(rows, 2 * inner + c0, 2 * inner + c1)
+        sel = slice(int(t0), int(t1)) if rows is None else rows
+        q = gemm(sel, c0, c1)
+        k = gemm(sel, inner + c0, inner + c1)
+        v = gemm(sel, 2 * inner + c0, 2 * inner + c1)
         fused = torch.empty((q.shape[0], 3 * width), dtype=dtype, device=device)
         fused[:, :width] = q
         fused[:, width : 2 * width] = k
@@ -2514,13 +2517,10 @@ def _run_chunked_attention_int8(
                     he = hs + g
                     c0, c1 = hs * head_dim, he * head_dim
                     if a2_on:
-                        def _rows_gemm(rows, r0, r1):
-                            if rows is None:
-                                xq_c, xs_c, mid_c = x_qdata, x_scale, qkv_mid
-                            else:
-                                xq_c = x_qdata.index_select(0, rows)
-                                xs_c = x_scale.index_select(0, rows)
-                                mid_c = None if qkv_mid is None else qkv_mid.index_select(0, rows)
+                        def _rows_gemm(sel, r0, r1):
+                            xq_c = x_qdata[sel]
+                            xs_c = x_scale[sel]
+                            mid_c = None if qkv_mid is None else qkv_mid[sel]
                             buf = _int8_gemm_prequant(
                                 xq_c, xs_c, qkv_qdata[r0:r1], _slice_scale(qkv_scale, r0, r1),
                                 dtype, _slice_bias(b_qkv, r0, r1),
@@ -2595,13 +2595,10 @@ def _run_chunked_attention_int8(
         he = hs + g
         c0, c1 = hs * head_dim, he * head_dim
         if a2_on:
-            def _rows_gemm(rows, r0, r1):
-                if rows is None:
-                    xq_c, xs_c, mid_c = x_qdata, x_scale, qkv_mid
-                else:
-                    xq_c = x_qdata.index_select(0, rows)
-                    xs_c = x_scale.index_select(0, rows)
-                    mid_c = None if qkv_mid is None else qkv_mid.index_select(0, rows)
+            def _rows_gemm(sel, r0, r1):
+                xq_c = x_qdata[sel]
+                xs_c = x_scale[sel]
+                mid_c = None if qkv_mid is None else qkv_mid[sel]
                 buf = _int8_gemm_prequant(
                     xq_c, xs_c, qkv_qdata[r0:r1], _slice_scale(qkv_scale, r0, r1),
                     dtype, _slice_bias(b_qkv, r0, r1),
@@ -3059,13 +3056,10 @@ def _make_chunked_attn_forward(head_chunks: int, token_chunk: int, out_proj_mode
                     he = hs + g
                     c0, c1 = hs * head_dim, he * head_dim
                     if a2_on:
-                        def _rows_gemm(rows, r0, r1):
-                            if rows is None:
-                                xq_c, xs_c, mid_c = x_qdata, x_scale, qkv_mid
-                            else:
-                                xq_c = x_qdata.index_select(0, rows)
-                                xs_c = x_scale.index_select(0, rows)
-                                mid_c = None if qkv_mid is None else qkv_mid.index_select(0, rows)
+                        def _rows_gemm(sel, r0, r1):
+                            xq_c = x_qdata[sel]
+                            xs_c = x_scale[sel]
+                            mid_c = None if qkv_mid is None else qkv_mid[sel]
                             buf = _int8_gemm_prequant(xq_c, xs_c, qkv_qdata[r0:r1], _sc(r0, r1), dtype, _bs(r0, r1))
                             if mid_c is not None:
                                 torch.addmm(buf, mid_c, qkv_b_sa[r0:r1].t(), beta=1.0, alpha=1.0, out=buf)

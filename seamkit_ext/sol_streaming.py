@@ -333,7 +333,17 @@ def run_morton_chunked_sol_attn(
         for t0 in range(0, t, chunk):
             t1 = min(t0 + chunk, t)
             rows = None if row_perm is None else row_perm[t0:t1]
-            yield qkv_chunk_fn(rows, t0, t1)
+            block = qkv_chunk_fn(rows, t0, t1)
+            got = int(block.shape[-2])
+            if got != t1 - t0:
+                # Guard rail: a callback that forgets to slice produces a full-length
+                # "chunk", and the kernel only complains later with a confusing
+                # "chunk starts must be 64-aligned". Fail with the real cause instead.
+                raise ValueError(
+                    f"run_morton_chunked_sol_attn: chunk [{t0},{t1}) produced {got} rows; "
+                    "the callback must slice rows [t0:t1) (or gather exactly t1-t0 rows)"
+                )
+            yield block
 
     out, km_next, vsc_next = cuda_backend.sol_attn_chunked(
         _factory,
