@@ -232,6 +232,59 @@ $$\mathrm{RoPE}\!\left(\mathrm{QKNorm}\!\left((P_\phi X)\,W_{QKV}^\top + b_{QKV}
    - 对 `mass_sol_attn_triton` vs `mass_sol_attn_eager` 断言 $\cos \ge 0.998$。
 2. **硬切断链测试**：在第 6 帧插入全局像素突变（模拟硬切），断言第 5、6 帧的所有 token 均获得 `m_j == 1`（零跨镜误压缩）。
 
+#### 4) 落地状态（2026-11-29 实测封板）
+
+已施工：`seamkit_ext/route3_sol_bridge.py`、`seamkit_ext/mass_sol_attn.py`、`tests/test_track_a3_route3_sol.py`（26 项全绿，7.3 s），接入 `chunked_sage.py`（`_apply_a3_context` + `_attend_group` 的 `key_bias` + 两个节点开关）与 `route3/engine.py`（只向 `transformer_options["route3"]` 补 `latent_t/gh/gw`，行为零变化）。
+
+**① 静止背景恒等定理：开 β 严格精确，不开必崩**
+
+| 配置 | `cos(O_comp, O_full)` | `rel` |
+|---|---|---|
+| 逐行 `β_j = log m_j` | **1.0000017** | 2.29e-07 |
+| 不加 β（错误基线） | 0.9801959 | 1.9e-01 |
+
+**② `ck.sol_attn(key_bias=...)` 的真实约束（我按任务书的警告逐条实测验证）**
+
+| 设置 | cos vs 精确 fp32 |
+|---|---|
+| `key_bias` 但**不**用 sink 覆盖 | 0.5445（≈ 完全没加偏置） |
+| `key_bias` + `sink_blocks` 覆盖压缩尾段 | **0.9999067** |
+| 同上但 `sink_q` 只覆盖 prefix | 0.9748 |
+| 同上且 `sink_q` 覆盖**全部** query 块 | **0.9999066** |
+
+⇒ 落地口径固定为 `sink_blocks=(n_full//64, n_blocks)` + `sink_q=(0, n_blocks)`。这里比任务书 A3a 更简单：`key_bias` 是**逐行**的，所以压缩尾段起点**不需要 64 对齐**，边界块整块划进 sink 即可，零精度损失、零分桶。
+
+**③ 任务书的 `MassHomogeneousPacker` 已被实测否定（不必实现）**
+
+退火扫描「背景列逐帧抖动」强度，逐行 `m_j` 与 Route3 现有的标量 `β0` 全程不可区分：
+
+| 抖动 | 逐行 `m_j` | 标量 `β0` | Δ |
+|---|---|---|---|
+| 0.00 | 1.0000014 | 1.0000014 | +0.0000000 |
+| 0.05 | 0.9990307 | 0.9990591 | −0.0000284 |
+| 0.20 | 0.9846143 | 0.9850833 | −0.0004691 |
+
+原因：同一空间列的 6 个锚点键值相同，**唯一重要的是该列总质量** `Σ_j m_j = N_P`，而 `β0 = ln(N_P/N_kept)` 恰好精确保持它（`e^{β0}·N_kept = N_P`）。抖动变大时两者同时失效（压缩前提本身在崩），标量反而略优（各向同性抖动下的低方差估计）。所以 A3 直接复用 Route3 的 `β0` 就够，逐行 `m_j` 只是把定理口径补齐。
+
+**④ 压缩比与收益（合成网格，s_bg=3）**
+
+| 前景占比 | `r = S'/S` | 推算单步提速 | 激活显存 |
+|---|---|---|---|
+| 15% | **0.578** | 2.43× | −42% |
+| 25% | 0.625 | 2.22× | −38% |
+| 40% | 0.703 | 1.79× | −30% |
+
+推算口径：`linear∝S`、`attn∝S²`、A3 步骤里 45% 的键必须走精确分支（β 只能精确分支）⇒ `1 / (0.543r + 0.395·(0.45+0.55·0.46)·r²)`。`r=0.62` 时 **2.26×**，红线 1.6× 有 ~41% 余量。
+
+**⑤ 三条必须写进 worklog 的约束**
+
+1. **A3 ⊥ A2**：`sol_attn_chunked` 没有 `key_bias` 入参，A3 步骤强制 `streaming=False`（代码里已硬关）。代价为零 —— A3 把 `S` 压到 `0.58S` 后本来就不再需要 8GB 流式分块。
+2. **A3 ⊥ Morton**：Morton 置换会把 β 尾段打散，`sink_blocks` 的连续块区间随之失效（实测 0.9999→0.54）。`_make_chunked_run_blocks` 里加了硬护栏：只要 `sol_ctx["key_bias"]` 非空就强制 `morton_info = None`。
+3. **必须挂 Route3 AutoMask + Apply**：没有 `transformer_options["route3"]["plan"]` 时两个开关静默无效（原样返回稠密）。
+
+**⑥ 尚未做（下一步）**：真机 `155k` 二采端到端计时（需要起 ComfyUI + 关后台进程，占用整机内存）；Route3 AutoMask 在本机实拍素材上的掩码质量 / `r` 复核；`sink_q=(0,N)` 带来的「全部 query 精确看压缩尾段」在 `hc` 规划里是否要单列显存预算。
+
+
 ---
 
 ### Track A4（后置 · 仅 15s `221k+` 极限长视频）：时间衰减 Radial Sparse ($O(T\log T)$) + 跨层路由复用
@@ -319,7 +372,7 @@ $$\mathrm{RoPE}\!\left(\mathrm{QKNorm}\!\left((P_\phi X)\,W_{QKV}^\top + b_{QKV}
 | **Sprint 1** | **✅ 已完成 (`1e1cb67`)** | 外接开关框架 + Track A1（非负 U 型 $\tau_\ell / a_\ell$） | `seamkit_ext/{__init__,capability,sol_schedule}.py`；`chunked_sage.py` | `seamkit_accel_profile` + `sol_layer_schedule`；`H3_SEAMKIT_PATCH=0` | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_a1_sol_schedule.py route3/tests/test_chunked_sage.py` | 14/14 + 9/9 全绿；`off` 逐比特一致（定位修正为二采 ~9% 收益） |
 | **Sprint 2** | **✅ 已完成 (`1e1cb67`)** | Track A2（`Morton-Before-QKV` × `sol_attn_chunked` 流式 + 65k 门控） | `seamkit_ext/sol_streaming.py`；`chunked_sage.py` | `fast`/`extreme` 且 `S >= 65536` 自动启用 | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_a2_sol_streaming.py` | 14/14 全绿；`cos >= 0.9999`；CFG 双槽缓存命中；155k 二采显存大幅下降 |
 | **Sprint 3（已交付 `57ba4c9`）** | **✅ E6 + E5a 组件已完成；E5a 待 fc2 旋转域 LoRA 后接入** | **Track E6（WDDM / 32GB RAM / AIMDO 护栏 + 1-Block 预取）+ Track E5a（`SwiGLU+ConvRot256+INT8` 独立 DLL）** | 新建 `seamkit_ext/wddm_guard.py`、`csrc/swiglu_convrot_cuda.cu`、`seamkit_ext/swiglu_convrot_ops.py`；接入 `chunked_sage.py` | 独立子开关 + 自动探针回退（零画质损失，全步默认受益） | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_e5_swiglu_convrot.py tests/test_track_e6_wddm_guard.py` | E6 13/13、E5a 6/6 全绿；E5a 实测 `13.73×` / `−2016 MiB`；**E5a 未接入见 §3 Track E5 落地状态** |
-| **Sprint 4（现有 INT8 最大提速核弹）** | **⬜ 待施工** | **Track A3（Route 3 $\beta$ 质量守恒背景压缩 × `Sol-Attn`）** | 新建 `seamkit_ext/route3_sol_bridge.py`、`seamkit_ext/mass_sol_attn.py`（复用 `route3/`）；接入 `chunked_sage.py` | `route3_bg_stride`（默认关闭，二采/低 sigma 启用） | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_a3_route3_sol.py` | 静止背景恒等定理 `cos >= 0.9999`；硬切断链 100% 命中；二采 `155k` 端到端提速 `>= 1.6×` 且激活显存降 `>= 35%` |
+| **Sprint 4（现有 INT8 最大提速核弹）** | **✅ 已完成（待真机计时）** | **Track A3（Route 3 $\beta$ 质量守恒背景压缩 × `Sol-Attn`）** | `seamkit_ext/route3_sol_bridge.py`、`seamkit_ext/mass_sol_attn.py`；接入 `chunked_sage.py` + `route3/engine.py` | `route3_bg_stride`（默认 1 = 关闭）、`route3_max_sigma`（默认 0.65） | `D:/comfyui/comfyenv/python.exe tests/test_track_a3_route3_sol.py` | 26/26 全绿；恒等定理 `cos=1.0000017`（无 β 则 0.9802）；CUDA `key_bias` vs 精确 `cos=0.9999066`；硬切断链 5/6/7 帧全 `m=1`、1280 行零跨镜借用；`r=0.578–0.703`、推算 **1.79–2.43×**、显存 −30%~−42%；**A3 ⊥ A2（无 `key_bias`）⊥ Morton（打散 β 尾段）** |
 | **Sprint 5（后置 · 按需触发）** | **⏸ 待有模型/15s+ 再做** | **Track E3（W6A8 / W4A8 / SVDQuant W4A4 接管）+ Track A4（15s 221k+ Radial Sparse）** | `seamkit_ext/quant_layout_bridge.py`、`seamkit_ext/radial_sparse_attn.py` | 仅当手头有 W6A8/W4A4 权重或跑 15s–20s 极限长视频时启用 | `D:/comfyui/comfyenv/python.exe -m pytest tests/test_track_e3_quant_layouts.py tests/test_track_a4_radial_sparse.py` | E3 分块误差 `<= 1e-2`；A4 仅在 `T >= 131072` 明显收益时启用 |
 
 ---

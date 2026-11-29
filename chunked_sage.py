@@ -90,6 +90,8 @@ try:
     from . import seamkit_ext as _seamkit
     from .seamkit_ext import capability as _seamkit_cap
     from .seamkit_ext import sol_streaming as _seamkit_stream
+    from .seamkit_ext import route3_sol_bridge as _seamkit_a3
+    from .seamkit_ext import mass_sol_attn as _seamkit_mass
     from .seamkit_ext.sol_schedule import (
         VALID_SOL_SCHEDULES as _VALID_SOL_SCHEDULES,
         align_token_aug as _align_token_aug,
@@ -101,6 +103,8 @@ except ImportError:  # flat import (standalone scripts / tests loading chunked_s
     import seamkit_ext as _seamkit  # type: ignore[no-redef]
     from seamkit_ext import capability as _seamkit_cap  # type: ignore[no-redef]
     from seamkit_ext import sol_streaming as _seamkit_stream  # type: ignore[no-redef]
+    from seamkit_ext import route3_sol_bridge as _seamkit_a3  # type: ignore[no-redef]
+    from seamkit_ext import mass_sol_attn as _seamkit_mass  # type: ignore[no-redef]
     from seamkit_ext.sol_schedule import (  # type: ignore[no-redef]
         VALID_SOL_SCHEDULES as _VALID_SOL_SCHEDULES,
         align_token_aug as _align_token_aug,
@@ -399,6 +403,97 @@ class _PermutedLayoutProxy:
         return getattr(self._base, name)
 
 
+_A3_NOTE: set[str] = set()
+
+
+def _apply_a3_context(sol_ctx: dict, sol_cfg: dict, transformer_options, layout,
+                      seq_len: int, cur_sigma: float | None) -> dict:
+    """Track A3: bolt Route 3's β mass conservation onto this Sol-Attn step.
+
+    Route 3 already dropped the background rows before `_run_blocks`; all that is left is to
+    tell Sol-Attn that each surviving background block stands for `m_j` original rows. The only
+    channel `comfy_kitchen` exposes for that is `sol_attn(key_bias=...)`, and it is **exact
+    branch only** — so the biased tail must be sink-covered and every query block must sit in
+    `sink_q`. Measured (`tests/test_track_a3_route3_sol.py`): no sink coverage -> cos 0.54,
+    full coverage -> 0.99990 (the bf16/INT8 numerical ceiling).
+
+    A3 is mutually exclusive with Track A2: `sol_attn_chunked` has no `key_bias` parameter, so
+    streaming is switched off for these steps. That costs nothing in practice — A3 already
+    shrinks `S` to ~0.58×, which is what made streaming necessary at 155k in the first place.
+    """
+    try:
+        stride = int(sol_cfg.get("route3_bg_stride", 1) or 1)
+    except (TypeError, ValueError):
+        return sol_ctx
+    if stride <= 1:
+        return sol_ctx
+    r3 = transformer_options.get("route3") if isinstance(transformer_options, dict) else None
+    if not isinstance(r3, dict):
+        return sol_ctx
+    plan = r3.get("plan")
+    try:
+        latent_t = int(r3.get("latent_t", 0) or 0)
+        gh = int(r3.get("gh", 0) or 0)
+        gw = int(r3.get("gw", 0) or 0)
+    except (TypeError, ValueError):
+        return sol_ctx
+    if plan is None or latent_t <= 0 or gh <= 0 or gw <= 0:
+        if "shape" not in _A3_NOTE:
+            _A3_NOTE.add("shape")
+            logger.warning("Track A3: route3 plan present but latent shape unknown; staying dense")
+        return sol_ctx
+
+    cfg = _seamkit_a3.read_config(
+        stride=stride,
+        max_sigma=float(sol_cfg.get("route3_max_sigma", _seamkit_a3.DEFAULT_MAX_SIGMA)),
+    )
+    if not _seamkit_mass.probe_mass_support().get("available"):
+        if "probe" not in _A3_NOTE:
+            _A3_NOTE.add("probe")
+            logger.warning("Track A3: ck.sol_attn has no key_bias; β mass conservation "
+                           "unavailable, staying dense")
+        return sol_ctx
+    ok, why = _seamkit_a3.a3_step_allowed(cfg, sigma=cur_sigma, seq_len=int(seq_len))
+    if not ok:
+        if why not in _A3_NOTE:
+            _A3_NOTE.add(why)
+            logger.info("Track A3 skipped: %s", why)
+        return sol_ctx
+
+    try:
+        mp = _seamkit_a3.build_mass_plan(
+            plan, latent_t, gh, gw,
+            cuts=transformer_options.get("route3_cuts"),
+            pin_tokens=transformer_options.get("route3_pin_tokens"),
+            require_mass_sum=False,   # never crash the sampler over bookkeeping
+        )
+        bias = mp.bias(device=getattr(getattr(layout, "position_ids", None), "device", None))
+    except Exception as exc:  # Probe-Before-Use: a broken plan must not kill the step
+        if "build" not in _A3_NOTE:
+            _A3_NOTE.add("build")
+            logger.warning("Track A3: mass plan failed (%s: %s); staying dense",
+                           type(exc).__name__, exc)
+        return sol_ctx
+    if bias is None or int(bias.numel()) != int(seq_len):
+        if "len" not in _A3_NOTE:
+            _A3_NOTE.add("len")
+            logger.warning("Track A3: bias length %s != seq_len %d; staying dense",
+                           None if bias is None else int(bias.numel()), int(seq_len))
+        return sol_ctx
+
+    sol_ctx["key_bias"] = bias
+    sol_ctx["sink_blocks"] = list(mp.sink_blocks)
+    sol_ctx["sink_q"] = list(mp.sink_q)
+    sol_ctx["streaming"] = False          # sol_attn_chunked has no key_bias
+    sol_ctx["a3_plan"] = mp
+    sol_ctx["shift_rel_fwd"] = None       # Morton would scatter the biased tail
+    sol_ctx["shift_rel_inv"] = None
+    if "first" not in _A3_NOTE:
+        _A3_NOTE.add("first")
+        logger.info("Track A3 armed: %s", _seamkit_a3.describe_mass_plan(mp))
+    return sol_ctx
+
+
 def _build_sol_context(layout, seq_len: int, sol_cfg: dict, transformer_options: dict):
     """Decide whether this forward pass runs Sol-Attn sparse mode and compute sink/Morton metadata."""
     if not sol_cfg or sol_cfg.get("attention_mode") != "sol_attn_sparse":
@@ -509,6 +604,9 @@ def _build_sol_context(layout, seq_len: int, sol_cfg: dict, transformer_options:
             )
         except Exception:  # never let bookkeeping break the sampler
             pass
+
+    # Track A3 runs last: it overrides sink/key_bias and must see the final seq_len.
+    sol_ctx = _apply_a3_context(sol_ctx, sol_cfg, transformer_options, layout, seq_len, cur_sigma)
     return sol_ctx, morton_info
 
 
@@ -794,6 +892,11 @@ def _attend_group(
                     _permute_nhd_span_inplace(v_g, shift_va, shift_vb, rel_fwd)
         sol_scale = (q_g.shape[-1] ** -0.5) * float(attn_temp_scale) if attn_temp_scale != 1.0 else None
         sol_tau, sol_aug = _resolve_sol_layer_params(sol_ctx, block_idx)
+        # Track A3: β mass conservation for Route 3's dropped background rows. `None` on every
+        # non-A3 step, so the extra branch is a single `is not None` cost.
+        sol_kb = sol_ctx.get("key_bias")
+        if sol_kb is not None and int(sol_kb.numel()) != int(q_g.shape[1]):
+            sol_kb = None          # shape drift (should never happen) -> stay mass-unweighted
         o_g = _ck.sol_attn(
             q_g,
             k_g,
@@ -803,6 +906,7 @@ def _attend_group(
             topk_ratio=sol_ctx["topk_ratio"],
             sink_blocks=list(sol_ctx["sink_blocks"]),
             sink_q=list(sol_ctx["sink_q"]),
+            key_bias=sol_kb,
             tail=True,
             token_aug=sol_aug,
         )
@@ -1353,6 +1457,12 @@ def _make_chunked_run_blocks(
         active_morton = None
         run_layout = layout
         run_mod_segments = mod_segments
+
+        if sol_ctx is not None and sol_ctx.get("key_bias") is not None:
+            # Track A3 invariant: the β-weighted tail must stay a contiguous block range so
+            # `sink_blocks` can cover it. A Morton permutation would scatter it and silently
+            # drop the mass correction (measured: cos 0.9999 -> 0.54), so refuse to permute.
+            morton_info = None
 
         if sol_ctx is not None:
             transformer_options["_chunked_sage_sol_ctx"] = sol_ctx
@@ -3647,7 +3757,7 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                         "• off：不启用任何 seamkit_ext 加速（旧工作流逐比特不变）；\n"
                         "• safe：Track A1 分层 U 型调度 + 上游签名/数值探针（探针不过自动回退稠密）；\n"
                         "• fast：safe + Track A2 Morton-Before-QKV 流式引擎（Q/K/V 全量不再实例化，峰值激活再降 41–51%）；\n"
-                        "• extreme：fast + Track A3 Route3 β 守恒压缩 / A4 Radial 稀疏（Sprint 4 起生效）。\n"
+                        "• extreme：fast + Track A4 Radial 稀疏（Sprint 5 起；A3 不在此档，见 route3_bg_stride）。\n"
                         "A2 需 qkv_proj 为 INT8 ConvRot 且上游 sol_attn_chunked 探针通过，否则自动只跑 A1。"
                     ),
                 ),
@@ -3661,6 +3771,29 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                         "• u_shape_balanced：首尾 6/8 层 tau-0.10 保精度，中段 30 层 tau+0.25 且 token_aug=0（省 276-553MB 工作区）；\n"
                         "• u_shape_fast：首尾 tau-0.05，中段 tau+0.35 且 token_aug=0。\n"
                         "token_aug 恒按 64 对齐；过渡层 min(32,a) 因 sol_attn 校验只能落在 0。"
+                    ),
+                ),
+                io.Int.Input(
+                    "route3_bg_stride",
+                    default=1, min=1, max=4, step=1,
+                    tooltip=(
+                        "Track A3：Route 3 背景 token 压缩 × Sol-Attn 的 β 质量守恒开关。\n"
+                        "• 1（默认，关闭）：一行都不删，行为与改动前完全一致；\n"
+                        "• 2 / 3：背景按该步长抽帧（3 = 推荐甜点），配合上游 Route3 AutoMask/Apply 使用。\n"
+                        "只在该步 sigma <= route3_max_sigma（默认 0.65，即二采精修或一采中后段）且序列"
+                        " >= 24576 token 时生效；每删一行都会带 β=log(m) 偏置保持注意力总质量严格守恒。\n"
+                        "S' ≈ 0.58–0.70 S：MLP/QKV 线性降 r，注意力降 r²，实测端点约 1.7–2.3×。\n"
+                        "⚠ 与 Track A2 流式互斥（sol_attn_chunked 没有 key_bias 入参），开 A3 的步骤会自动回精确路径。\n"
+                        "⚠ 上游必须挂 Route3 AutoMask + Apply，否则没有可压缩的 plan，本开关静默无效。"
+                    ),
+                ),
+                io.Float.Input(
+                    "route3_max_sigma",
+                    default=0.65, min=0.0, max=2.0, step=0.05,
+                    tooltip=(
+                        "Track A3 的 sigma 上限。高噪声首步的运动/前景掩码不可靠，误删会把整帧背景糊掉，"
+                        "所以默认只在 sigma <= 0.65（二采 3 步全命中、一采后 2 步）启用。"
+                        "调高会更快但可能在首步引入背景撕裂；调到 0 等于关闭 A3。"
                     ),
                 ),
             ],
@@ -3692,6 +3825,8 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
         lora_fast_mode: str = "auto",
         seamkit_accel_profile: str = _seamkit.DEFAULT_PROFILE,
         sol_layer_schedule: str = "uniform",
+        route3_bg_stride: int = 1,
+        route3_max_sigma: float = 0.65,
     ) -> io.NodeOutput:
         if _cuda_archs is None:
             raise RuntimeError(
@@ -3812,6 +3947,9 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             "sol_streaming": eff_streaming,
             "sol_stream_stats": stream_stats,
             "sol_stream_chunk_tokens": _seamkit_stream.DEFAULT_CHUNK_TOKENS,
+            # Track A3 (Route 3 β mass conservation). `1` = off, so the key is inert by default.
+            "route3_bg_stride": int(route3_bg_stride),
+            "route3_max_sigma": float(route3_max_sigma),
         }
 
         # Offload upstream INT8-linear standard LoRA patches from `m.patches` to exact BF16

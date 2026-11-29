@@ -276,6 +276,9 @@ def splitstream_forward(model, x, timestep, context, transformer_options=None,
     with (beta_attention(model, n_full, eff_beta, phase_full) if eff_beta is not None else _nullctx()):
         transformer_options["route3"] = {
             "n_full": n_full, "plan": plan, "phase_full": phase_full,
+            # Track A3 (`seamkit_ext.route3_sol_bridge`) rebuilds the per-row mass map from
+            # these three plus the plan; without them it cannot tell `gh*gw` from `latent_t`.
+            "latent_t": int(latent_t), "gh": int(lat_h) // 2, "gw": int(lat_w) // 2,
         }
         h = model._run_blocks(h, t_emb, mod_segments, shim, transformer_options)
 
