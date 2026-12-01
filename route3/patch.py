@@ -25,7 +25,7 @@ import types
 
 import torch
 
-from .engine import splitstream_forward
+from .engine import _chunked_route3_config, _route3_sigma, _route3_sol_step_allowed, splitstream_forward
 
 __all__ = ["install", "malloc_graph_active", "Route3State"]
 
@@ -96,11 +96,21 @@ def install(model_patcher, s_bg=3, beta=None, fg_mask_fn=None, state=None,
                         denoise_mask=denoise_mask,
                         audio_denoise_mask=audio_denoise_mask, **kw)
 
+        topts = transformer_options or {}
+        sol_config = _chunked_route3_config(self)
+        if sol_config is not None and (
+            s_bg == 1 or not _route3_sol_step_allowed(
+                self, sol_config, _route3_sigma(timestep, topts), x[0].device, context.dtype, beta,
+            )
+        ):
+            st.passthrough += 1
+            return orig(x, timestep, context, transformer_options,
+                        minimax_payload=minimax_payload, **kw)
+
         # 末步全稠密收尾（last_step_dense=True）：前 N-1 步走 Route 3 压缩定结构，
         # 最后 1 步自动回切原生全稠密 forward（直通 SageAttention），全帧联合细化背景细节，
         # 彻底消灭复杂实景视频中「非锚点帧 → 锚点帧」的清晰度呼吸跳变！
         if last_step_dense:
-            topts = transformer_options or {}
             last_sig = topts.get("route3_last_sigma", None)
             if last_sig is None:
                 ss = topts.get("sample_sigmas", None)
@@ -121,7 +131,9 @@ def install(model_patcher, s_bg=3, beta=None, fg_mask_fn=None, state=None,
                         pass
                     print("[SeamKit] Route3: last_step_dense -> full dense forward (sigma=%.4f <= %.4f)"
                           % (sigma_cur, float(last_sig)), flush=True)
-                    return orig(x, timestep, context, transformer_options,
+                    if sol_config is not None:
+                        topts = dict(topts, _route3_force_dense=True)
+                    return orig(x, timestep, context, topts,
                                 minimax_payload=minimax_payload,
                                 denoise_mask=denoise_mask,
                                 audio_denoise_mask=audio_denoise_mask, **kw)
@@ -175,7 +187,7 @@ def install(model_patcher, s_bg=3, beta=None, fg_mask_fn=None, state=None,
         if scale != 1.0:
             out[1] = ((1.0 - scale) * (audio_src * carry)
                       + (1.0 + (scale - 1.0) * sigma_a).to(out[1].dtype) * out[1])
-        if mask is not None and s_bg != 1:
+        if plan.fg_local.numel() + plan.bg_local.numel() < plan.video_rows:
             st.compressed += 1
         else:
             st.passthrough += 1

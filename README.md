@@ -1,18 +1,49 @@
-# comfyui-h3-seamkit (v2.9)
+# comfyui-h3-seamkit (v3.0)
 
-**面向 8GB 消费级显卡（RTX 4060 Laptop 实测 10s/15s 原生 1080p 与真 2.7K/3K，全程 0 OOM）的 MiniMax H3 单窗加速、高锐度推理与 v2.9 异构扩秩高动态自蒸馏 LoRA 套件。** 同一套 `head_chunks=0` 显存求解器按 6/8/10/12/16/24GB 自动选档，A100 / H100 / 4090 / 5090 / RTX PRO 6000 走 `exact` 逐位一致路径。
+**面向 8GB 消费级显卡（RTX 4060 Laptop 实测单采 & 双采原生 1080p 与真 2.7K/3K，稳跑 `~113W` 满功耗、全程 0 OOM）的 MiniMax H3 / Sulphur-3 低显存单窗加速、高锐度推理与自蒸馏 LoRA 套件。** 同一套 `head_chunks=0` 显存求解器按 6/8/10/12/16/24GB 自动选档，A100 / H100 / 4090 / 5090 / RTX PRO 6000 走 `exact` 逐位一致路径。
 
-> 推理节点、安全解码与 [`train/`](train/) 都在本仓库内完成，不改 `ComfyUI`、`ComfyUI-KJNodes`、`comfyui-minimax-h3-audio-T8` 的源码。32GB 内存撞上 `hostbuf_grow` 时，再用 [`tools/pinned_memory_patch.py`](tools/pinned_memory_patch.py) 把 ComfyUI 的 pinned 上限调到预设 `stable`。
+> 推理节点、安全解码、零 Commit 内存流式 `SafeCorrector` 与 [`train/`](train/) 都在本仓库内完成，不改 `ComfyUI`、`ComfyUI-KJNodes`、`comfyui-minimax-h3-audio-T8` 源码。
 >
-> - **原理与公式**：[`docs/PRINCIPLES_AND_FORMULAS.md`](docs/PRINCIPLES_AND_FORMULAS.md)（显存削峰、WDDM 激活预算、Roofline、Packed-Rank BF16 旁路、`0.57` 断崖、Split-Band RoPE、四相 Shifted-Morton、`Sol-H3-VAE` 分块解码、Scheme 2A 去油）。
-> - **自蒸馏训练方案（AMD MI300X ROCm & NVIDIA A100/G4）**：[`docs/AMD_MI300X_V3_ACTION_LORA_PLAN.md`](docs/AMD_MI300X_V3_ACTION_LORA_PLAN.md)、[`docs/A100_LORA_TRAINING_PLAN.md`](docs/A100_LORA_TRAINING_PLAN.md) 与 [`train/`](train/)。
-> - **下一代 v3.0 底层协同与千步抗错位训练蓝图**：[`docs/H3_ANIME_ENGINE_V3_ARCHITECTURE.md`](docs/H3_ANIME_ENGINE_V3_ARCHITECTURE.md)、[`docs/V3_LONG_HORIZON_1000STEP_AND_LIMB_FIX_PLAN.md`](docs/V3_LONG_HORIZON_1000STEP_AND_LIMB_FIX_PLAN.md)。
+> - **原理与数学公式（含 v3.0 全部原创推导）**：[`docs/PRINCIPLES_AND_FORMULAS.md`](docs/PRINCIPLES_AND_FORMULAS.md)（显存削峰、WDDM 激活预算、BF16/W6A8 无混叠流式、W6A8 列切片对齐、`shift=12` 单采四段消缝标定、零提交内存 `SafeCorrector`、32GB 内存工作集与 110W 满功耗条件、Packed-Rank BF16 旁路、Split-Band RoPE、四相 Shifted-Morton、`Sol-H3-VAE` 分块解码、Scheme 2A 去油）。
+> - **v3.0 架构与谱正交白皮书**：[`docs/H3_ANIME_ENGINE_V3_ARCHITECTURE.md`](docs/H3_ANIME_ENGINE_V3_ARCHITECTURE.md) 与训练代码 [`train/`](train/)。
 > - **工作流参数**：[`examples/README.md`](examples/README.md)。旧版多窗硬切：[`docs/README_LEGACY_HARDCUT.md`](docs/README_LEGACY_HARDCUT.md)、[`docs/GUIDE.md`](docs/GUIDE.md)。
 > - 运行时依赖上游 [comfyui-minimax-h3-audio-T8](https://github.com/T8mars/comfyui-minimax-h3-audio-T8)（GPL-3.0-or-later）。本仓库许可 **GPL-3.0-or-later**。
 
 ---
 
-## 核心特性（v2.9）
+## v3.0 核心新增：Sulphur-3 单采原生 1080p 8GB 适配与 110W 满功耗释放
+
+1. **BF16 / W6A8 / W4A8 无混叠流式注意力 + 零拷贝 Track B/A2**：
+   - 修复非预量化层（如混合精度 `keepB0-1-49` 的 BF16 边层 `blocks.{0,1,49}` 及分组量化 `W6A8/W4A8`）在 `streaming + hc>=2` 下的残差原地覆写混叠问题（独立残差累加缓冲 `resid_target`，实测 `hc=2/4` 与 `exact` 余弦 **`cos = 1.000000`**）。
+   - [`seamkit_ext/quant_fast_ops.py`](seamkit_ext/quant_fast_ops.py) 原生支持 `w6a8_int8`（`group_size=32, convrot=256`）与 `asym_w4a8_int8` 零拷贝头分组切片与 Track A2 `sol_attn_chunked` 流式注意。
+2. **`shift_video = 12` 单采四段稀疏标定（彻底抹平 128px 块缝）**：
+   - 修正 `singlepass_15_fast` 步表以匹配 `shift=12` 实际噪声轨迹（15 步末步 $\sigma_{14} = 0.4615$）：前 2 步（$\sigma > 0.992$）100% dense 定构图 → 中段温和 `u_shape_balanced + aug=64` → 低噪段（$0.55 \le \sigma < 0.76$）收紧 $\tau$ 并稠密化首尾块 `0-1,48-49` → **末步（$\sigma < 0.55$）强制 100% dense** 彻底消除 $4\times 4$ DiT token（`128×128 px`）块缝。`W6A8` 原生 1080p 实测 128px 块缝降至 **`1.164×`**，1:1 边缘宽度达 **`2.70 / 3.21 px`**。
+   - **单采原生 1080p 必须保持 `rope_hf_scale = 1.0`**（`1.2` 仅适用于 544p→1080p 二采超分）。
+3. **8GB 零提交内存流式 `SafeCorrector`（`mmap_bf16_stream` + CUDA 双流异步预取）**：
+   - 新增 [`safe_corrector.py`](safe_corrector.py)（`MiniMaxH3SafeCorrectorLoader` / `MiniMaxH3SafeCorrectorApply`）：支持从只读 `safetensors` 映射逐块流式执行（**`0.00 GiB` Private Commit 内存**、单块显存 `~68 MiB`）、独立 CUDA `copy_stream` 异步预取下一块、`SageAttention2++ (D=64)` 自注意力加速，LayerNorm/调制/残差严格留 FP32，与官方 FP32+autocast 余弦 **`cos = 0.99957`**。
+4. **32GB 内存工作集保护与 RTX 4060 110W 满功耗释放**：
+   - [`seamkit_ext/wddm_guard.py`](seamkit_ext/wddm_guard.py) 在 `OUTER_SAMPLE` 采样前自动卸载闲置 15GB `Qwen3-VL TE` 与 3.4GB `VideoVAE`（可用内存瞬时回升 `+12~16 GiB`），并在 H3 前向期间自动挂起不兼容异构层的 `aimdo` 编译器护栏（零侵入，免改 ComfyUI 源码）。
+   - 配合 **W6A8 (`14.89 GiB`) + 去掉启动参数里的 `--disable-async-offload`（开启原生 2-stream 异步权重卸载）**，RTX 4060 Laptop 90 秒实测均值功耗 **`113.4W`（最低 `109.5W`，`>=95W` 占比 `100.0%`，`<50W` 空泡 `0.0%`）、SM 利用率恒定 `100.0%`、硬盘硬换页暴降 `99.8%`**。
+
+---
+
+## 量化档位与出片画质实测排序（单采原生 1080p 选型指南）
+
+以下排序基于 **RTX 4060 Laptop 8GB / 32GB RAM** 在 `1920×1088` 原生画布上的真实 1:1 像素裁切、2D 径向频谱（PSD）、边缘宽度与 128px 块缝实测得出：
+
+| 推荐度 | 组合方案（底模 + 注意力 + Corrector） | 实测画质与观感评价 | 硬件与速度表现（8GB / 32GB） |
+|---|---|---|---|
+| **🥇 最高画质（参数基准最佳）** | **INT8 ConvRot (`~20.6 GiB`) + `V1` 纯全注意力参数**（`attention_mode="dense_sage"`, `out_proj_mode="auto/streaming"`, `rope_hf_scale=1.0`, `step_cache_mode="off"`, **`noCorr` 关 Corrector**） | **出片效果最好、与原版无补丁 1080p 像素级一致**：暖光影对比饱满、眼神清澈、零块缝（`1.30×`）、真实 `900p–1000p+` 有效细节（768–1088p 频谱比 768p 放大高 `+6.6~7.4 dB`） | 全稠密较慢；32GB 内存塞 20.6GB 模型较紧（48–64GB RAM 或追求极致短片画质首选） |
+| **🥈 8GB/32GB 综合主力首推** | **W6A8 (`14.89 GiB`, `Sulphur-3_ref2va_w6a8.safetensors`) + 新版 `shift=12` `singlepass_15_fast`（前 2 步 + 末步 100% dense）+ `noCorr` + `rope_hf_scale=1.0`** | **近乎无损追平 `V1` 锐度**：高清动漫 1:1 实测边缘宽度 **`2.70 / 3.21 px`**、128px 块缝 **`1.164×`（完全消失）**，6-bit 精度 `cos≈0.9997` 远胜 4-bit，发丝/五官/饰品利落干净 | **32GB 内存零换页、4060 稳锁 `113.4W / 100% SM`**，体积省 ~6 GiB，中段稀疏大幅提速；**已设为单采工作流默认配方** |
+| **🥉 按需备选** | **叠加 `s3_corrector`（`earlyCorr` 前段 `end_step=4` > 全程 Corrector）** | `s3_corrector` 在 384p/736p 低分数据上训练，全程开启会洗淡对比度（边缘梯度 `grad95` 降 `-32%`）并带来轻微磨皮感；**二次元动漫建议直接关掉（`strength=0`）**，真人长片若遇动作漂移再把 `strength` 改为 `1.0` 开 `earlyCorr` | 走 `mmap_bf16_stream`（`0.00 GiB` Private Commit 内存）+ CUDA 双流预取 |
+| **❌ 不推荐** | **`W4A8` (`10.65 GiB`, 4-bit)** | **质量太差，不想用** —— 4-bit 量化噪点与边缘发糙明显，叠加稀疏注意力后二次元线稿和纹理涂抹严重；虽然功耗和内存好看，但画质不达标，**直接换 W6A8** | — |
+
+> **如何一键切到最顶级的 `V1` 同款画质参数？**
+> 直接拖入 [`examples/workflow_sulphur3_singlepass_1080p_8gb.json`](examples/workflow_sulphur3_singlepass_1080p_8gb.json)——工作流里 `rope_hf_scale=1.0`、`attn_temp_scale=1.0`、`step_cache_mode="off"`、`Corrector strength=0 (noCorr)` 已全部对齐 `V1` 最佳参数；想要极限无损画质只需把 `#201 MiniMaxH3ChunkedSageAttentionPatch` 的 `attention_mode` 从 `sol_attn_sparse` 切为 **`dense_sage`** 即可。
+
+---
+
+## 核心特性（v2.9 延续）
 
 1. **分块 QKV + WDDM 防溢出显存求解器（`MiniMaxH3ChunkedSageAttentionPatch`）**
    - Token 分块 ConvRot 预量化、头分组零拷贝、首尾 FP32 I/O 分块。`streaming` 去掉整段 `[S, 7168]` 输出缓冲：10s `864p` 激活从 `6.70 GiB` 降到 **`1.98 GiB`**，15s 原生 1080p（负载 `756.2`）单窗 0 OOM。
@@ -43,7 +74,18 @@
 
 ## 工作流
 
-日常拖 [`examples/`](examples/) 里的 JSON。主力单窗工作流均为双路 ChunkedSage：`head_chunks=0`、`token_chunk_size=16384`、`sol_dense_blocks=48-49`、一采 `sol_tau=1.20` / `sol_max_sigma=0.90`，二采 `sol_tau=1.35`。耗时是 RTX 4060 Laptop 8GB、10s 的全程估计。
+日常拖 [`examples/`](examples/) 里的 JSON。
+
+### v3.0 Sulphur-3 / MiniMax H3 单采 & 双采工作流（开箱即用）
+
+| 工作流 | 模式与推荐底模 | 成片 | 特点与用途 |
+|---|---|---|---|
+| **[`workflow_sulphur3_singlepass_1080p_8gb.json`](examples/workflow_sulphur3_singlepass_1080p_8gb.json)** | 单采 15 步 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`**（或改 `0.98 MP` 跑 `1344×768`） | **★ v3.0 单采原生 1080p 主力可用版**：默认 `singlepass_15_fast`（`shift=12` 标定，前 2 步+末步 100% dense 去 128px 缝）+ `rope_hf_scale=1.0` + `noCorr`（`strength=0`，改 `1.0` 一键开 `earlyCorr` 零 Commit 内存 `mmap_bf16_stream`）；把 `attention_mode` 切 `dense_sage` 即得 `V1` 最高画质同款参数 |
+| **[`workflow_sulphur3_twopass_t8_strict_1080p_8gb.json`](examples/workflow_sulphur3_twopass_t8_strict_1080p_8gb.json)** | T8 严格双采 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`** | 严格按 T8 双采拓扑 + 8GB 流式四合一 `SafeCorrector (mmap_bf16_stream)`，一键切换无/前/后/双 Corrector |
+
+### v2.9 DaSiWa / H3 双采保锐工作流
+
+双路 ChunkedSage：`head_chunks=0`、`token_chunk_size=16384`、`sol_dense_blocks=48-49`、一采 `sol_tau=1.20` / `sol_max_sigma=0.90`，二采 `sol_tau=1.35`。耗时是 RTX 4060 Laptop 8GB、10s 的全程估计。
 
 | 工作流 | 二采画布 | 成片 | 10s 全程 | 用途 |
 |---|---|---|---:|---|
@@ -125,11 +167,12 @@
 
 ---
 
-## 节点一览（18 个）
+## 节点一览（20 个）
 
 | 类别 | 节点 | 职责 |
 |---|---|---|
-| **MiniMax H3 Hard Cut** | `MiniMaxH3ChunkedSageAttentionPatch` | 分块 QKV、BF16 LoRA 旁路、Sol-Attn、四相 Morton、Split-Band RoPE。一采/二采各挂一路 |
+| **MiniMax H3 Hard Cut** | `MiniMaxH3ChunkedSageAttentionPatch` | 分块 QKV、BF16 LoRA 旁路、W6A8/W4A8 Track B/A2、Sol-Attn、`shift=12` 分段步表、四相 Morton、Split-Band RoPE、采样前闲置 TE/VAE 释放 |
+| | `MiniMaxH3SafeCorrectorLoader` / `Apply` | 8GB 零提交内存流式 Sulphur-3 Corrector（`mmap_bf16_stream` + CUDA 双流异步预取 + `SageAttention2++ D=64`，与 T8 `H3_CORRECTOR` 互通） |
 | | `MiniMaxH3SafeAVDecode` | Sol-H3-VAE / INT8 VAE 音视频解码；长片按 5-latent 分段 |
 | | `MiniMaxH3StreamingVSRSave` | 流式 RelayVSR Flash 解码并直通 `ffmpeg` 封装 H.264/AAC MP4（32GB 内存零 OOM，额外内存 `< 0.2 GiB`） |
 | | `MiniMaxH3HardCutFirstPassPlan` / `Pass2Plan` | 片长、`17n+5` 帧网格、一采/二采分辨率（0.02 MP 步进） |
@@ -146,33 +189,38 @@
 
 ```text
 comfyui-h3-seamkit/
-├── chunked_sage.py                 # 分块 QKV、BF16 LoRA、Sol-Attn、显存求解器
+├── chunked_sage.py                 # 分块 QKV、BF16/W6A8/W4A8 流式、BF16 LoRA、Sol-Attn、显存求解器
+├── safe_corrector.py               # 8GB 零提交内存 mmap 流式 SafeCorrector + 双流异步预取
 ├── sol_vae_decode.py               # Sol-H3-VAE 安全分块解码
 ├── vsr_stream_save.py              # 流式 RelayVSR Flash 解码直出 MP4（32GB 防内存 OOM）
 ├── h3_upscale.py                   # 二采执行与 [SeamKit] 日志
+├── seamkit_ext/                    # Track A2 流式、Track B W6A8/W4A8、shift=12 步表、StepCache、WDDM/RAM 护栏
 ├── nodes.py / nodes_firstpass.py   # 上下游规划、一采采样
 ├── nodes_latent_cache.py           # AV latent 存读
 ├── hardcut_math.py / bridge.py     # 帧网格与 T8 运行时桥
 ├── train/                          # 教师、train_h3_lora.py、评测、slice_lora_stylekeep.py
-├── examples/                       # 三套 v2.8 工作流 + 2.7K 旧预设 + v1.4 归档
-├── route3/                         # 双流实验与 route3/tests/
-├── docs/                           # 公式、训练计划、v1.4 指南与归档
-└── tools/                          # pinned_memory_patch、切镜/缓存/接缝分析
+├── examples/                       # v3.0 Sulphur-3 单采/双采 1080p 工作流 + v2.9 工作流 + 归档
+├── tests/ & route3/tests/          # 单元测试与回归测试
+├── docs/                           # 核心原理、数学公式、架构白皮书与使用指南
+└── tools/                          # convert_h3_quant、pinned_memory_patch、切镜/缓存/接缝分析
 ```
 
 ```bash
 for f in route3/tests/test_*.py; do PYTHONPATH=. python "$f" || exit 1; done
+for f in tests/test_singlepass_accel.py tests/test_safe_corrector.py tests/test_track_e6_wddm_guard.py; do PYTHONPATH=. python "$f" || exit 1; done
 python -m py_compile train/*.py
 ```
-
-`route3/tests/` 里有 7 个测试文件：分块注意力、Sol-VAE 解码、装配、双流数学、引擎、掩码、集成。
 
 ---
 
 ## 致谢与许可
 
 - **[ComfyUI-KJNodes](https://github.com/kijai/ComfyUI-KJNodes)**（**Kijai**）：int64-safe per-thread INT8 Triton 量化，以及 SM75–SM120 的 SageAttention2++ 分发约定。
-- **ComfyUI / `comfy_kitchen`、Sol-Attn (arXiv:2607.24027)、Sol-H3-VAE**：INT8 ConvRot CUTLASS（含原地残差 epilogue）、`rms_adaln`、`sol_attn`，以及 24 层非因果 FP16 视频解码器。
+- **ComfyUI / `comfy_kitchen`、Sol-Attn (arXiv:2607.24027)、Sol-H3-VAE**：INT8 ConvRot CUTLASS（含原地残差 epilogue）、`w6a8_int8` / `asym_w4a8_int8`、`rms_adaln`、`sol_attn`，以及 24 层非因果 FP16 视频解码器。
 - **[comfyui-minimax-h3-audio-T8](https://github.com/T8mars/comfyui-minimax-h3-audio-T8)**（**T8mars**）：H3 音视频双时钟与 3D 潜空间放大器。
 
 **License**: GPL-3.0-or-later（见 [`LICENSE`](LICENSE)）。
+
+---
+
+> minimax h3.1啥时候来啊，12月期末考试月结束了能来吗

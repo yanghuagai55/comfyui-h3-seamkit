@@ -1,6 +1,15 @@
-# 示例工作流总览（v2.9）
+# 示例工作流总览（v3.0）
 
-本目录提供四套面向 8GB–24GB 显卡（RTX 4060 8GB 实测 0 OOM、WDDM 防溢出自动显存分块 + 四相 Shifted-Morton 零接缝）的 **v2.9 单窗主力工作流**，以及早期多窗硬切归档示例。
+本目录提供面向 8GB–24GB 显卡（RTX 4060 8GB 实测 0 OOM、WDDM 防溢出自动显存分块 + 四相 Shifted-Morton 零接缝）的 **v3.0 Sulphur-3 原生 1080p 单采/双采工作流**、**v2.9 单窗主力工作流**，以及早期多窗硬切归档示例。
+
+## 零、v3.0 Sulphur-3 原生 1080p 工作流（8GB 显存 / 32GB 内存开箱即用）
+
+| 文件 | 模式与推荐底模 | 成片 | 推荐用途 |
+|---|---|---|---|
+| **[`workflow_sulphur3_singlepass_1080p_8gb.json`](workflow_sulphur3_singlepass_1080p_8gb.json)** | 单采 15 步 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`**（10s 推荐改 `0.98 MP` 跑 `1344×768`） | **★ v3.0 单采原生 1080p 主力可用版**：`shift=12` 四段无块缝步表（前 2 步+末步 100% dense，128px 块缝 `1.164×`）+ `rope_hf_scale=1.0` + 默认 `noCorr`（`strength=0`，改 `1.0` 一键开 `earlyCorr` 零 Commit 内存 `mmap_bf16_stream`）；`attention_mode` 切 `dense_sage` 即得 `V1` 最佳画质同款参数 |
+| **[`workflow_sulphur3_twopass_t8_strict_1080p_8gb.json`](workflow_sulphur3_twopass_t8_strict_1080p_8gb.json)** | T8 严格双采 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`** | 严格对齐 T8 双采链路 + 8GB 零提交内存四合一 `SafeCorrector`，一键切换无/前/后/双 Corrector |
+
+> **量化质量排序**：`INT8 + V1 dense_sage + noCorr`（画质天花板）> **`W6A8 (14.89 GiB) + singlepass_15_fast + noCorr`**（8GB/32GB 综合主力首推，113.4W 满血、零换页、锐度追平 dense）> 挂 `s3_corrector`（`earlyCorr` > 全程）≫ `W4A8`（**4-bit 质量太差，不推荐使用**）。
 
 ## 一、v2.9 四套主力单窗工作流（推荐直接拖入 ComfyUI）
 

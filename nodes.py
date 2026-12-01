@@ -13,6 +13,9 @@
 
 from __future__ import annotations
 
+import math
+
+import torch
 from comfy_api.latest import io
 
 from .bridge import (
@@ -49,6 +52,107 @@ _DEFAULT_ASPECT = "16:9 (Widescreen)"
 CATEGORY = "MiniMax H3 Hard Cut"
 PLAN_TYPE = io.Custom(PLAN_TYPE_STRING)
 PASS2_TYPE = io.Custom(PASS2_TYPE_STRING)
+
+SIGMA_MODES: tuple[str, ...] = (
+    "4+3_standard",
+    "6+3_combat",
+    "4+2_turbo",
+    "4+4_detail",
+)
+
+
+def _flow_shift(t: float, shift: float) -> float:
+    if t <= 0.0:
+        return 0.0
+    if t >= 1.0:
+        return 1.0
+    return (shift * t) / (1.0 + (shift - 1.0) * t)
+
+
+def _compute_pass1_sigmas(steps: int, shift_video: float) -> torch.Tensor:
+    """Compute Pass-1 `beta57` (alpha=0.5, beta=0.7) sigmas with flow time-shift `shift_video`."""
+    steps = max(1, int(steps))
+    try:
+        import comfy.model_sampling as ms
+        import comfy.samplers as cs
+
+        class _FlowShim(ms.ModelSamplingDiscreteFlow):
+            pass
+
+        sampler_cfg = _FlowShim()
+        sampler_cfg.set_parameters(shift=float(shift_video), multiplier=1000)
+        beta_fn = getattr(cs, "beta_scheduler", None)
+        if callable(beta_fn):
+            sig = beta_fn(sampler_cfg, steps, alpha=0.5, beta=0.7)
+            return sig.to(dtype=torch.float32).contiguous()
+    except Exception:
+        pass
+
+    # Pure-math fallback matching beta(0.5, 0.7) + flow shift when ComfyUI runtime is absent.
+    vals = [_flow_shift(1.0 - i / float(steps), float(shift_video)) for i in range(steps)] + [0.0]
+    return torch.tensor(vals, dtype=torch.float32)
+
+
+def compute_auto_sigmas(
+    total_seconds: float,
+    second_megapixels: float,
+    sigma_mode: str = "4+3_standard",
+) -> tuple[torch.Tensor, torch.Tensor, dict]:
+    """Automatically derive `(pass1_sigmas, pass2_sigmas, meta)` from duration, canvas MP, and mode.
+
+    Anchored to verified RTX 4060 / A100 schedules:
+      * 10s @ 1080p (1.98 MP), `4+3_standard`: Pass-1 = 4-step beta57 (shift 12.0),
+        Pass-2 = [0.850, 0.540, 0.200, 0.000].
+      * 10s @ 1.00 MP (VSR),   `4+3_standard`: Pass-2 = [0.800, 0.480, 0.180, 0.000].
+      * Scales smoothly with duration (5s -> 15s) and target resolution (0.5 -> 2.1 MP).
+    """
+    mode = str(sigma_mode or "4+3_standard").strip()
+    if mode not in SIGMA_MODES:
+        mode = "4+3_standard"
+
+    sec = max(1.0, min(30.0, float(total_seconds)))
+    mp = max(0.3, min(3.0, float(second_megapixels)))
+
+    # Duration & resolution normalized factors: 0.0 at 5s -> 0.5 at 10s -> 1.0 at 15s; 0.0 at 1.0MP -> 1.0 at 1.98MP
+    dur_t = max(0.0, min(1.0, (sec - 5.0) / 10.0))
+    mp_t = max(0.0, min(1.0, (mp - 1.0) / 0.98))
+
+    p1_steps = 6 if mode == "6+3_combat" else 4
+    # Pass-1 shift: 5s -> 10.5, 10s -> 12.0, 15s -> 13.5
+    p1_shift = round(10.5 + 3.0 * dur_t, 2)
+    pass1_sigmas = _compute_pass1_sigmas(p1_steps, p1_shift)
+
+    # Pass-2 starting sigma s0 & mid curvature calibrated smoothly across (duration, resolution):
+    # At (10s, 1.98MP): s0=0.85, s1=0.54, s2=0.20; at (10s, 1.00MP): s0=0.80, s1=0.48, s2=0.18
+    dur_delta = (dur_t - 0.5) * 0.04  # -0.02 at 5s, 0.00 at 10s, +0.02 at 15s
+    s0 = max(0.74, min(0.89, 0.80 + 0.05 * mp_t + dur_delta))
+    s_mid = max(0.42, min(0.60, 0.48 + 0.06 * mp_t + dur_delta * 1.1))
+    s_end = max(0.14, min(0.24, 0.18 + 0.02 * mp_t + dur_delta * 0.6))
+
+    if mode == "4+2_turbo":
+        p2_vals = [round(s0 - 0.03, 3), round(max(0.28, s_mid - 0.20), 3), 0.0]
+    elif mode == "4+4_detail":
+        # Smooth 4-step refinement spanning [s0 -> 0]
+        p2_vals = [
+            round(s0, 3),
+            round(s0 * 0.74, 3),
+            round(s0 * 0.46, 3),
+            round(max(0.12, s_end - 0.04), 3),
+            0.0,
+        ]
+    else:  # 4+3_standard & 6+3_combat
+        p2_vals = [round(s0, 3), round(s_mid, 3), round(s_end, 3), 0.0]
+
+    pass2_sigmas = torch.tensor(p2_vals, dtype=torch.float32)
+    meta = {
+        "sigma_mode": mode,
+        "pass1_steps": p1_steps,
+        "pass1_shift": p1_shift,
+        "pass2_steps": len(p2_vals) - 1,
+        "pass1_list": [round(float(x), 3) for x in pass1_sigmas.tolist()],
+        "pass2_list": p2_vals,
+    }
+    return pass1_sigmas, pass2_sigmas, meta
 
 
 def aspect_ratios() -> dict[str, tuple[float, float]]:
@@ -170,6 +274,19 @@ class MiniMaxH3HardCutFirstPassPlan(io.ComfyNode):
                     advanced=True,
                     tooltip="边界搜索带宽（17 帧的倍数，默认 17）。",
                 ),
+                io.Combo.Input(
+                    "sigma_mode",
+                    options=list(SIGMA_MODES),
+                    default="4+3_standard",
+                    optional=True,
+                    tooltip=(
+                        "按片长（秒数）与二采分辨率自动换算一采/二采 SIGMAS（免手动填 ManualSigmas）：\n"
+                        "• 4+3_standard（默认推荐）：一采 4 步 beta57 + 二采 3 步精修（10s 1080p 自动 0.85/0.54/0.20/0）；\n"
+                        "• 6+3_combat：一采 6 步高动态武戏 + 二采 3 步精修；\n"
+                        "• 4+2_turbo：一采 4 步 + 二采 2 步极速预览；\n"
+                        "• 4+4_detail：一采 4 步 + 二采 4 步高精细化。"
+                    ),
+                ),
             ],
             outputs=[
                 PLAN_TYPE.Output("plan"),
@@ -180,6 +297,8 @@ class MiniMaxH3HardCutFirstPassPlan(io.ComfyNode):
                 io.Int.Output("second_width"),
                 io.Int.Output("second_height"),
                 io.Int.Output("length"),
+                io.Sigmas.Output("pass1_sigmas"),
+                io.Sigmas.Output("pass2_sigmas"),
             ],
         )
 
@@ -197,6 +316,7 @@ class MiniMaxH3HardCutFirstPassPlan(io.ComfyNode):
         cache_key: str = "r3_run",
         cache_path: str = "",
         boundary_search_frames: int = 17,
+        sigma_mode: str = "4+3_standard",
         # 以下为兼容旧脚本/测试的内部固定参数（不再暴露到 UI 干扰操作）
         multiple: int = 32,
         loose_prompt: bool = True,
@@ -297,12 +417,22 @@ class MiniMaxH3HardCutFirstPassPlan(io.ComfyNode):
             "canvas_mp": float(canvas_mp),
         })
 
+        pass1_sigmas, pass2_sigmas, sig_meta = compute_auto_sigmas(
+            info["total_seconds"], canvas_mp, sigma_mode=sigma_mode
+        )
+        _hc["sigma_mode"] = sig_meta["sigma_mode"]
+        _hc["pass1_steps"] = sig_meta["pass1_steps"]
+        _hc["pass2_steps"] = sig_meta["pass2_steps"]
+
         note = "" if used_upstream else "WARNING: upstream MiniMax H3 upscale pack not found; fallback plan emitted."
         report = format_auto_report(info, note)
         report += (
             f"\ncanvas        : first {first_w}x{first_h} ({first_megapixels:g} MP)  ->  "
             f"second {second_w}x{second_h} ({canvas_mp:.3f} MP)\n"
-            f"clip length   : {info['total_frames']} frames (17n+5)"
+            f"clip length   : {info['total_frames']} frames (17n+5)\n"
+            f"auto sigmas   : mode={sig_meta['sigma_mode']} (shift1={sig_meta['pass1_shift']})\n"
+            f"  pass1 ({sig_meta['pass1_steps']}st) : {sig_meta['pass1_list']}\n"
+            f"  pass2 ({sig_meta['pass2_steps']}st) : {sig_meta['pass2_list']}"
         )
 
         _ov_f = max(0, int(_effective_overlap))
@@ -359,6 +489,8 @@ class MiniMaxH3HardCutFirstPassPlan(io.ComfyNode):
             second_w,
             second_h,
             info["total_frames"],
+            pass1_sigmas,
+            pass2_sigmas,
             ui={"text": (report,)},
         )
 

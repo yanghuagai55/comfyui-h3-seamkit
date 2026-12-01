@@ -228,6 +228,41 @@ class MiniMaxH3FirstPassSampler(io.ComfyNode):
                 return io.NodeOutput(out, dict(out), True)
 
         # ── 3. 官方采样流程（逐行照抄 SamplerCustomAdvanced.execute）──────
+        # 先卸载残留的动态显存非 DiT 模型（如 15 GB Qwen3-VL TE / 3.4 GB VAE），
+        # 避免 32 GB 物理内存被 TE+VAE+DiT 同时驻留挤爆到 <2 GiB 触发 WDDM 共享显存换页。
+        try:
+            import gc as _gc
+
+            _mm = comfy.model_management
+            _dit = guider.model_patcher
+            _dit_base = getattr(_dit, "model", None)
+            _dev = getattr(_dit, "load_device", None) or _mm.get_torch_device()
+            _keep = [
+                _m
+                for _m in getattr(_mm, "current_loaded_models", ())
+                if getattr(_m, "model", None) is not None
+                and (
+                    _m.model is _dit
+                    or (_dit_base is not None and getattr(_m.model, "model", None) is _dit_base)
+                )
+            ]
+            if _dev is not None and hasattr(_mm, "free_memory"):
+                _unloaded = _mm.free_memory(1e30, _dev, keep_loaded=_keep, for_dynamic=False)
+                if _unloaded:
+                    _names = [
+                        type(getattr(getattr(_u, "model", None), "model", None)).__name__
+                        for _u in _unloaded
+                    ]
+                    print(
+                        f"[SeamKit] 一采前释放残留非 DiT 模型 ({len(_unloaded)} 个: {', '.join(_names)})，回收显存与 pinned 内存",
+                        flush=True,
+                    )
+            _gc.collect()
+            if hasattr(_mm, "soft_empty_cache"):
+                _mm.soft_empty_cache()
+        except Exception:
+            pass
+
         latent = latent_image
         li = latent["samples"]
         latent = latent.copy()

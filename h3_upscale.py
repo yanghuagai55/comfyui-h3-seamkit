@@ -527,6 +527,47 @@ def _upscale_chunk(learned, chunk_latent, plan):
     return upscaled["samples"].tensors[0]
 
 
+def _evict_non_dit_models(model, stage_label: str = "二采") -> None:
+    """Evict stale DynamicVRAM TE/VAE models (e.g. 15 GB Qwen3-VL + 3.4 GB VAE) before 20B DiT runs.
+
+    ComfyUI's `load_models_gpu` uses `for_dynamic=True` when loading DynamicVRAM models, so TE
+    (15.0 GB) + VAE (3.4 GB) stay staged and pinned in host RAM alongside the 20 GB DiT, squeezing
+    32 GB systems down to ~1.9 GiB free RAM and triggering Windows WDDM Shared Memory / swap stalls.
+    Keeping any `LoadedModel` sharing `model.model` preserves the already-staged DiT between passes.
+    """
+    try:
+        import gc
+
+        mm = comfy.model_management
+        dit_base = getattr(model, "model", None)
+        dev = getattr(model, "load_device", None) or mm.get_torch_device()
+        keep = [
+            m
+            for m in getattr(mm, "current_loaded_models", ())
+            if getattr(m, "model", None) is not None
+            and (
+                m.model is model
+                or (dit_base is not None and getattr(m.model, "model", None) is dit_base)
+            )
+        ]
+        if dev is not None and hasattr(mm, "free_memory"):
+            unloaded = mm.free_memory(1e30, dev, keep_loaded=keep, for_dynamic=False)
+            if unloaded:
+                names = [
+                    type(getattr(getattr(u, "model", None), "model", None)).__name__
+                    for u in unloaded
+                ]
+                print(
+                    f"[SeamKit] {stage_label}前释放残留非 DiT 模型 ({len(unloaded)} 个: {', '.join(names)})，回收显存与 pinned 内存",
+                    flush=True,
+                )
+        gc.collect()
+        if hasattr(mm, "soft_empty_cache"):
+            mm.soft_empty_cache()
+    except Exception:
+        pass
+
+
 def _sample_fullframe(
     core,
     sampling,
@@ -1563,6 +1604,7 @@ def execute(
             f"| 负载 {_load_val:.1f} (稳妥 {_eff_load_pass:.0f} / 警戒 {_eff_load_fail:.0f})",
             flush=True,
         )
+        _evict_non_dit_models(model, "二采")
         _live = []
         try:
             import psutil
@@ -1756,6 +1798,7 @@ def execute(
             except Exception:
                 _topts.pop("route3_last_sigma", None)
         try:
+            _evict_non_dit_models(model, "二采窗口")
             sampled = _sample_fullframe(
                 core,
                 sampling,

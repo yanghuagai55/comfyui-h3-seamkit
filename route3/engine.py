@@ -32,6 +32,13 @@ from .assembly import reconstruct_moving
 from .splitstream_attn import beta_for_sequence, route3_plan, splitstream_attention
 from .route3_block import rms_rope_split_half_ref
 
+try:
+    from ..seamkit_ext import is_enabled as seamkit_enabled
+    from ..seamkit_ext.route3_sol_bridge import route3_layout_view
+except ImportError:
+    from seamkit_ext import is_enabled as seamkit_enabled
+    from seamkit_ext.route3_sol_bridge import route3_layout_view
+
 __all__ = ["splitstream_forward", "LayoutShim", "beta_attention", "fill_dropped"]
 
 
@@ -183,6 +190,50 @@ def fill_dropped(v_full, keep_mask_2d, phase_split=True, source_mask_2d=None,
     return out_all.reshape(T * P, *shape)
 
 
+def _chunked_route3_config(model):
+    """Read the configuration from the active ModelPatcher object patch."""
+    return (getattr(getattr(model, "_run_blocks", None), "_chunked_sage_route3_config", None)
+            if seamkit_enabled() else None)
+
+
+def _route3_sigma(timestep, transformer_options):
+    sigmas = transformer_options.get("sigmas")
+    if torch.is_tensor(sigmas) and sigmas.numel():
+        return float(sigmas.flatten()[0].item())
+    return float((timestep.flatten()[0] / 1000.0).float().item())
+
+
+def _route3_sol_step_allowed(model, config, sigma, device, dtype, beta):
+    step_profile = str(config.get("step_profile", "off") or "off")
+    if step_profile != "off" and sigma is not None:
+        try:
+            try:
+                from ..seamkit_ext import step_schedule as _step_sched
+            except ImportError:
+                from seamkit_ext import step_schedule as _step_sched
+            dec = _step_sched.resolve_step_decision(
+                step_profile,
+                config.get("step_rules", ""),
+                cur_sigma=float(sigma),
+                base_tau=1.3,
+                base_aug=64,
+                base_schedule="uniform",
+            )
+            if dec is not None and (dec.force_dense or dec.a3_enabled is False):
+                return False
+        except Exception:
+            pass
+    return (
+        config["available"] and device.type == "cuda" and dtype in (torch.bfloat16, torch.float16)
+        and config["min_sigma"] - 1e-6 <= sigma <= config["max_sigma"] + 1e-6
+        and (config["key_bias_mode"] == "off" or not torch.is_tensor(beta) or beta.numel() == 1)
+        and all(
+            getattr(block.attn.forward, "_is_chunked_sage_attn", False) and block.attn.head_dim == 128
+            for block in model.blocks
+        )
+    )
+
+
 def splitstream_forward(model, x, timestep, context, transformer_options=None,
                         minimax_payload=None, s_bg=3, beta=None, fg_mask=None,
                         keep_audio=True, return_plan=False, full_velocity=False,
@@ -211,9 +262,21 @@ def splitstream_forward(model, x, timestep, context, transformer_options=None,
     aa, ab, _ = _seg_of(layout, "audio")
     n_video = vb - va
 
+    sol_config = _chunked_route3_config(model)
+    sol_sigma = _route3_sigma(timestep, transformer_options) if sol_config is not None else None
+    if sol_config is not None and s_bg != 1:
+        if not _route3_sol_step_allowed(model, sol_config, sol_sigma, device, dtype, beta):
+            s_bg = 1
+        elif s_bg > 1:
+            s_bg = sol_config["stride"]
+
     r3_pins = transformer_options.get("route3_pin_tokens")
     plan = route3_plan(prefix_end=va, latent_t=latent_t, lat_h=lat_h, lat_w=lat_w,
                        s_bg=s_bg, fg_mask=fg_mask, pin_tokens=r3_pins)
+    if (sol_config is not None and s_bg != 1
+            and va + plan.fg_local.numel() + plan.bg_local.numel() < sol_config["min_tokens"]):
+        s_bg = 1
+        plan = route3_plan(va, latent_t, lat_h, lat_w, s_bg=s_bg)
 
     # keep = [0..va) + FG + BG，行号是完整布局的下标
     fg_global = va + plan.fg_local
@@ -250,10 +313,14 @@ def splitstream_forward(model, x, timestep, context, transformer_options=None,
             mod_segments.append((a, b, row_base + SEG_TAG[kind]))
 
     h_full = model._embed_and_pack(video_x, audio_x, context, layout, payload, transformer_options)
-    h = h_full[keep]
+    if sol_config is not None and (s_bg == 1 or fg_mask is None):
+        h, shim = h_full, layout
+    else:
+        h = h_full[keep]
+        pos = layout.position_ids[keep.cpu()].to(device)
+        shim = (route3_layout_view(pos, va, s_kept, audio_span=(aa, ab)) if sol_config is not None
+                else LayoutShim(pos, [(0, s_kept, "kept")]))
     del h_full
-    pos = layout.position_ids[keep.cpu()].to(device)
-    shim = LayoutShim(pos, [(0, s_kept, "kept")])
     t_emb = model._time_embedding(unique_t, device, dtype)
 
     n_full = int(plan.n_full)                         # branch1 键数（含 Prefix + FG + 未压缩 I-BG）
@@ -272,11 +339,21 @@ def splitstream_forward(model, x, timestep, context, transformer_options=None,
             else:
                 eff_beta = min(float(eff_beta), float(beta_max))
 
-    phase_full = plan.full_phase()
-    with (beta_attention(model, n_full, eff_beta, phase_full) if eff_beta is not None else _nullctx()):
-        transformer_options["route3"] = {
-            "n_full": n_full, "plan": plan, "phase_full": phase_full,
-        }
+    # Scalar bias goes through Sol-Attn without replacing the attention forward.
+    phase_full = plan.full_phase() if sol_config is None else None
+    route3_ctx = {
+        "n_full": n_full, "plan": plan, "phase_full": phase_full, "va": va,
+        "latent_t": latent_t, "gh": lat_h // 2, "gw": lat_w // 2, "eff_beta": eff_beta,
+    }
+    if sol_config is not None and s_kept < va + n_video:
+        route3_ctx.update(key_bias_mode=sol_config["key_bias_mode"], sigma=sol_sigma)
+        if torch.is_tensor(eff_beta) and eff_beta.numel() == 1:
+            route3_ctx["eff_beta"] = float(eff_beta.item())
+    transformer_options["route3"] = route3_ctx
+    if sol_config is None and eff_beta is not None:
+        with beta_attention(model, n_full, eff_beta, phase_full):
+            h = model._run_blocks(h, t_emb, mod_segments, shim, transformer_options)
+    else:
         h = model._run_blocks(h, t_emb, mod_segments, shim, transformer_options)
 
     # final layer：只喂保留下来的视频行
