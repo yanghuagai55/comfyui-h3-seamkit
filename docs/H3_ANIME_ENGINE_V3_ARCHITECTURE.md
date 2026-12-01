@@ -53,12 +53,14 @@ $$\Delta W_{\perp} = \Delta W_{\text{style}} \left(I_{d_{\text{in}}} - V_k V_k^\
 
 $$W_{\text{graviton}} = \gamma_{\text{preserve}} \cdot \left(W_{\text{base}} + \alpha \, \Delta W_{\perp}\right), \qquad \gamma_{\text{preserve}} = \frac{\|W_{\text{base}}\|_F}{\sqrt{\|W_{\text{base}}\|_F^2 + \alpha^2 \|\Delta W_{\perp}\|_F^2}} \approx 0.96$$
 
-> **训练端迁移推论（正交扩秩正则）**：在从已有保锐母版 $W_{\text{v2}} = B_0 A_0$（秩 $r_0 = 32$）扩秩至 $r = 64$ 蒸馏二次元 2D/2.5D 特性时，对新增秩子矩阵 $A_{\text{new}} \in \mathbb{R}^{32 \times d_{\text{in}}}$ 施加轻量行空间正交惩罚 $\mathcal{L}_{\text{orth}} = \lambda_{\text{orth}} \| A_{\text{new}} \hat{A}_0^\top \|_F^2$（其中 $\hat{A}_0$ 为行单位化的冻结旧基底），可严格复刻 `Graviton` 机制——旧 32 秩锁死物理结构，新 32 秩纯粹编码二次元墨线与半厚涂光影。
+> **训练端迁移推论（正交扩秩正则）**：在从已有保锐母版 $W_{\text{v2}} = B_0 A_0$（秩 $r_0 = 32$）扩秩至 $r = 64$ 蒸馏二次元 2D/2.5D 特性时，对新增秩子矩阵 $A_{\text{new}} \in \mathbb{R}^{32 \times d_{\text{in}}}$ 施加轻量行空间正交惩罚 $\mathcal{L}_{\text{orth}} = \lambda_{\text{orth}} \lVert A_{\text{new}} \hat{A}_0^\top \rVert_F^2$（其中 $\hat{A}_0$ 为行单位化的冻结旧基底），可严格复刻 `Graviton` 机制——旧 32 秩锁死物理结构，新 32 秩纯粹编码二次元墨线与半厚涂光影。
 
 ### 1.2 补齐 `token_refiner.blocks.{0,1}`（`200 → 208` 纯线性层扩展）
 MiniMax-H3 在进入 50 层主干前（见 `comfy/ldm/minimax/model.py:620-622`），先将 `Qwen3-VL-32B` 文本隐态经 `condition_proj` 映射至 $5376$ 维，再通过 **2 层无时间门控的纯 BF16 Transformer（`TokenRefiner`）**：
 
-$$x_{\text{txt}}^{(l+1)} = x_{\text{txt}}^{(l)} + \operatorname{MLP}_l\!\Big(\operatorname{RMSNorm}_2\big(x_{\text{txt}}^{(l)} + \operatorname{Attn}_l(\operatorname{RMSNorm}_1(x_{\text{txt}}^{(l)}))\big)\Big), \quad l \in \{0, 1\}$$
+$$
+x_{\text{txt}}^{(l+1)} = x_{\text{txt}}^{(l)} + \mathrm{MLP}_l\!\Big(\mathrm{RMSNorm}_2\big(x_{\text{txt}}^{(l)} + \mathrm{Attn}_l(\mathrm{RMSNorm}_1(x_{\text{txt}}^{(l)}))\big)\Big), \quad l \in \lbrace 0, 1 \rbrace
+$$
 
 - **成本**：文本长度 $S_{\text{txt}} \le 768 \ll S_{\text{vid}} \approx 1.5\times 10^5$，且在 8GB INT8 底模中原本即为纯 BF16；附加 8 个低秩线性层（`qkv_proj, out_proj, fc1, fc2`）的推理延迟 **$< 1\text{ ms}$**、额外峰值显存 **$= 0\text{ MB}$**，且依然严守 **`0` `adaln_proj`** 契约。
 - **收益**：市面全部主流 LoRA（`pika`、`LMS`、`turbo_4STEPS`）均为 `208` 层；解锁这 8 层后，双风格锚点词 `[2d_cel_sakuga]`（锐利赛璐璐平涂墨线）与 `[25d_illust]`（细腻半厚涂体积光与眼神高光）可在进入主干前完成干净的语义模态分流。
@@ -70,7 +72,7 @@ $$x_{\text{txt}}^{(l+1)} = x_{\text{txt}}^{(l)} + \operatorname{MLP}_l\!\Big(\op
 ### 2.1 问题形式化
 在 `MiniMaxH3Model` 中，时间条件调制包含两种不兼容的参数化形态（设单层调制输出维 $D_m = 6 \times 3 \times 5376 = 96768$，末层 $D_{\text{final}} = 10752$）：
 
-1. **未剪枝原版形态（`2688` 维）**：输入连续时间 $t \in [0, 1]$，经正弦编码与两层 MLP 得到 $\psi(t) = \operatorname{SiLU}(\operatorname{TimeEmbedder}(t)) \in \mathbb{R}^{2688}$，调制输出为：
+1. **未剪枝原版形态（`2688` 维）**：输入连续时间 $t \in [0, 1]$，经正弦编码与两层 MLP 得到 $\psi(t) = \mathrm{SiLU}(\mathrm{TimeEmbedder}(t)) \in \mathbb{R}^{2688}$，调制输出为：
    $$y_{\text{unpruned}}(t) = W_0 \psi(t) + b_0 + s \, B_{\text{src}} A_{\text{src}} \psi(t), \qquad A_{\text{src}} \in \mathbb{R}^{r \times 2688},\; B_{\text{src}} \in \mathbb{R}^{D_m \times r}$$
 2. **曲线主成分剪枝形态（`[1025, 8]` 维，如官方 `pruned`、`DaSiWa`、`Singularity`）**：预存 $G = 1025$ 个均匀采样点 $t_k = k / 1024$（$k = 0, \dots, 1024$）上的 8 维曲线坐标表 $T_{\text{tgt}} \in \mathbb{R}^{1025 \times 8}$（运行时分段线性插值，且 `apply_silu = False`），调制输出为：
    $$y_{\text{tgt}}(t_k) = W_{\text{tgt}} T_{\text{tgt}}[k]^\top + b_{\text{tgt}}$$
@@ -85,7 +87,7 @@ $$U_{\text{src}} = \begin{cases} \Psi_{1025} \, A_{\text{src}}^\top, & (\text{�
 
 $$\bar{t}_{\text{tgt}} = \frac{1}{G}\sum_{k=0}^{G-1} T_{\text{tgt}}[k] \in \mathbb{R}^{1 \times 8}, \qquad \bar{u}_{\text{src}} = \frac{1}{G}\sum_{k=0}^{G-1} U_{\text{src}}[k] \in \mathbb{R}^{1 \times r}$$
 
-对去均值矩阵 $\tilde{T}_{\text{tgt}} = T_{\text{tgt}} - \mathbf{1}\bar{t}_{\text{tgt}}$ 与 $\tilde{U}_{\text{src}} = U_{\text{src}} - \mathbf{1}\bar{u}_{\text{src}}$ 求解 $8 \times 8$ 正规方程（嵴系数 $\lambda = 10^{-6} \|\tilde{T}_{\text{tgt}}\|_F^2 / 8$ 保证病态奇异方向数值绝对稳定）：
+对去均值矩阵 $\tilde{T}_{\text{tgt}} = T_{\text{tgt}} - \mathbf{1}\bar{t}_{\text{tgt}}$ 与 $\tilde{U}_{\text{src}} = U_{\text{src}} - \mathbf{1}\bar{u}_{\text{src}}$ 求解 $8 \times 8$ 正规方程（嵴系数 $\lambda = 10^{-6} \lVert \tilde{T}_{\text{tgt}} \rVert_F^2 / 8$ 保证病态奇异方向数值绝对稳定）：
 
 $$A_{\text{compat}} = \tilde{U}_{\text{src}}^\top \tilde{T}_{\text{tgt}} \left(\tilde{T}_{\text{tgt}}^\top \tilde{T}_{\text{tgt}} + \lambda I_8\right)^{-1} \in \mathbb{R}^{r \times 8}$$
 
@@ -117,16 +119,18 @@ $$\frac{\sum_{i=1}^{R_*} \sigma_i^2}{\sum_{j=1}^{R_{\text{sum}}} \sigma_j^2} \ge
 - **代数性质**：由于 $Q_B^\top Q_B = I, Q_A^\top Q_A = I$，上述截断与全尺寸稠密矩阵 `SVD(B_cat @ A_cat)` 的最佳秩-$R_*$ Eckart–Young–Mirsky 逼近 **100% 数学恒等**！200 层在 GPU 上逐层流式预处理总耗时仅 **$\sim 0.7\text{ 秒}$**，采样期多 LoRA 旁路开销直降 **$6\times\text{–}8\times$**，同时自动消除多 LoRA 共线奇异值叠加导致的边缘过冲光晕。
 
 ### 3.2 Hadamard 旋转域直读 `INT8 × BF16` CUDA 融合算子（基于 `E:\cuda` `nvcc 13.2`）
-在 `chunked_sage.py` 中，底模主干对每个 token 分块执行 `RMSNorm + AdaLN` 得到未旋转激活 $h \in \mathbb{R}^{C_{\text{tok}} \times d_{\text{in}}}$ 后，立即施以分块阶数 $B_h = 256$ 的正交归一化 Walsh–Hadamard 变换 $\mathcal{H} = I_{d_{\text{in}}/256} \otimes H_{256}$（满足 $\mathcal{H}^\top = \mathcal{H}$ 且 $\mathcal{H}^2 = I_{d_{\text{in}}}$），并按行量化落盘为 $(X_q \in \mathbb{Z}_8^{S \times d_{\text{in}}},\; s_x \in \mathbb{R}_+^{S \times 1})$，使 $h \mathcal{H} \approx \operatorname{diag}(s_x) X_q$。
+在 `chunked_sage.py` 中，底模主干对每个 token 分块执行 `RMSNorm + AdaLN` 得到未旋转激活 $h \in \mathbb{R}^{C_{\text{tok}} \times d_{\text{in}}}$ 后，立即施以分块阶数 $B_h = 256$ 的正交归一化 Walsh–Hadamard 变换 $\mathcal{H} = I_{d_{\text{in}}/256} \otimes H_{256}$（满足 $\mathcal{H}^\top = \mathcal{H}$ 且 $\mathcal{H}^2 = I_{d_{\text{in}}}$），并按行量化落盘为 $(X_q \in \mathbb{Z}_8^{S \times d_{\text{in}}},\; s_x \in \mathbb{R}_+^{S \times 1})$，使 $h \mathcal{H} \approx \mathrm{diag}(s_x) X_q$。
 
 旧版旁路为了计算 $h \widetilde{A}^\top$，必须在 `qkv_proj` 与 `fc1` 阶段重新构造或保留未旋转的 BF16 激活 $h$（$S = 147\text{k}$ 时每层 $1.58\text{ GB}$，50 层往返重读产生 **$316\text{ GB/步}$** HBM 带宽开销）。利用正交不变性：
 
-$$h \, \widetilde{A}^\top = (h \, \mathcal{H}) \, (\widetilde{A} \, \mathcal{H})^\top = (\operatorname{diag}(s_x) X_q + \mathcal{E}_q) \, \widetilde{A}_{\text{rot}}^\top, \qquad \widetilde{A}_{\text{rot}} \triangleq \widetilde{A} \, \mathcal{H} \in \mathbb{R}^{R_* \times d_{\text{in}}}$$
+$$
+h \, \widetilde{A}^\top = (h \, \mathcal{H}) \, (\widetilde{A} \, \mathcal{H})^\top = (\mathrm{diag}(s_x) X_q + \mathcal{E}_q) \, \widetilde{A}_{\text{rot}}^\top, \qquad \widetilde{A}_{\text{rot}} \triangleq \widetilde{A} \, \mathcal{H} \in \mathbb{R}^{R_* \times d_{\text{in}}}
+$$
 
 - **预旋转零运行时成本**：在模型/LoRA 挂载阶段（一次性 `< 5 ms`）对极小的 $\widetilde{A} \in \mathbb{R}^{R_* \times d_{\text{in}}}$ 执行块大小 256 的快速 Walsh–Hadamard 变换得到 $\widetilde{A}_{\text{rot}}$。
 - **单核融合流水（`h3_rot_lora_cuda` + Triton/PyTorch 双兜底）**：
-  1. **Down-Projection Fused Kernel**：线程块从 L2/HBM 读取已驻留的 `int8` $X_q$ 瓦片与行缩放因子 $s_x$，在寄存器内转 `bf16`（或利用 `SM89` INT8/BF16 指令）直接乘 $\widetilde{A}_{\text{rot}}^\top$ 输出低秩中间态 $Z = \operatorname{diag}(s_x)(X_q \widetilde{A}_{\text{rot}}^\top) \in \mathbb{R}^{C_{\text{tok}} \times R_*}$（仅 $18\text{ MiB}$！）；
-  2. **Gated Residual Up-Projection**：将门控向量 $g_{\text{mod}}$ 折叠进 $\widetilde{B}_{\text{gated}} = \operatorname{diag}(g_{\text{mod}}) \widetilde{B}$，单次 `addmm_` 原地累加回主残差流 $x$。
+  1. **Down-Projection Fused Kernel**：线程块从 L2/HBM 读取已驻留的 `int8` $X_q$ 瓦片与行缩放因子 $s_x$，在寄存器内转 `bf16`（或利用 `SM89` INT8/BF16 指令）直接乘 $\widetilde{A}_{\text{rot}}^\top$ 输出低秩中间态 $Z = \mathrm{diag}(s_x)(X_q \widetilde{A}_{\text{rot}}^\top) \in \mathbb{R}^{C_{\text{tok}} \times R_*}$（仅 $18\text{ MiB}$！）；
+  2. **Gated Residual Up-Projection**：将门控向量 $g_{\text{mod}}$ 折叠进 $\widetilde{B}_{\text{gated}} = \mathrm{diag}(g_{\text{mod}}) \widetilde{B}$，单次 `addmm_` 原地累加回主残差流 $x$。
 - **量化信噪比保证**：Hadamard 旋转本身已将激活离群峰值均匀摊平至高斯分布（峰值抑制比 $\sim \sqrt{256}/3 \approx 5.3\times$），实测行级 INT8 输入下旋转域 LoRA 输出与精确 FP32 $h \widetilde{A}^\top \widetilde{B}^\top$ 的余弦相似度 **$\cos > 0.9994$**，彻底省去未旋转 BF16 激活缓冲。
 
 ---
@@ -184,7 +188,7 @@ $$h \, \widetilde{A}^\top = (h \, \mathcal{H}) \, (\widetilde{A} \, \mathcal{H})
 1. **第一步锚点（$\sigma_1 = 0.78$，结构去糊与姿态纠偏）**：
    输入 $x_{\sigma_1} = (1 - \sigma_1) z_{\text{up}} + \sigma_1 \varepsilon$，回归指向二次元满血教师真值 $z_{\text{anime}}^*$ 的速度 $v_1^* = (x_{\sigma_1} - z_{\text{anime}}^*) / \sigma_1$；单步欧拉预测干净估计 $\hat{z}_0^{(1)} = x_{\sigma_1} - \sigma_1 v_\theta(x_{\sigma_1}, \sigma_1)$。
 2. **第二步锚点（$\sigma_2 = 0.30$，自洽轨迹墨线锁锐）**：
-   按 50% 概率用真实一步欧拉推演点 $\tilde{x}_{\sigma_2} = (1 - \sigma_2) \operatorname{sg}(\hat{z}_0^{(1)}) + \sigma_2 \varepsilon$（另 50% 用连续区间 $\sigma \in [0.14, 0.78]$ 保障兼容任意 3 步用户），叠加运动门控梯度损失：
+   按 50% 概率用真实一步欧拉推演点 $\tilde{x}_{\sigma_2} = (1 - \sigma_2) \mathrm{sg}(\hat{z}_0^{(1)}) + \sigma_2 \varepsilon$（另 50% 用连续区间 $\sigma \in [0.14, 0.78]$ 保障兼容任意 3 步用户），叠加运动门控梯度损失：
    $$\mathcal{L}_{\text{total}} = \| v_\theta - v_{\text{ref}}^* \|_2^2 + \lambda_{\nabla} \|\nabla_{xy} v_\theta - \nabla_{xy} v_{\text{ref}}^*\|_1 + \lambda_{\text{orth}} \| A_{\text{new}} \hat{A}_0^\top \|_F^2 + \lambda_a \| v_{\theta, a} - v_a^* \|_2^2$$
 
 - **消费级 8GB 终端收益**：二采从 3 步减为 2 步全稀疏，叠加第 3 节的 QR-Core 与旋转域算子后：

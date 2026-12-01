@@ -59,7 +59,7 @@ $$M_{\text{mlp}}(S, C_{\text{tok}}) = 2 H S + 2 \cdot (3 F) \cdot \min(S, C_{\te
 
 $$B_{\text{act}}(V_{\text{total}}) = \max\!\big(2.0\text{ GiB},\; 0.88\, V_{\text{total}} - 0.90\text{ GiB}\big)$$
 
-求解器在均匀 ConvRot-256 约数集合 $G \in \{1, 2, 4, 7, 14, 28\}$（保证每组张量形状完全一致、零 `cudaMallocAsync` 池碎片）中选择满足 $M_{\text{attn}}(S, 56/G) \le B_{\text{act}}$ 的**最小（最快）$G$**，且仅当 $M_{\text{mlp}} > B_{\text{act}}$ 时才缩减 `token_chunk_size`（设 `head_chunks = 0` 即全自动最优）：
+求解器在均匀 ConvRot-256 约数集合 $G \in \lbrace 1, 2, 4, 7, 14, 28 \rbrace$（保证每组张量形状完全一致、零 `cudaMallocAsync` 池碎片）中选择满足 $M_{\text{attn}}(S, 56/G) \le B_{\text{act}}$ 的**最小（最快）$G$**，且仅当 $M_{\text{mlp}} > B_{\text{act}}$ 时才缩减 `token_chunk_size`（设 `head_chunks = 0` 即全自动最优）：
 
 | 显卡规格 ($V_{\text{total}}$) | 激活预算 $B_{\text{act}}$ | 5s 1080p ($79\text{k}$) | 10s 1080p ($153\text{k}$) | 15s 1080p ($224\text{k}$) | 20s 1080p ($296\text{k}$) |
 |---|---:|---|---|---|---|
@@ -125,7 +125,7 @@ $$T_{\text{step}}^{\text{sol}}(S) \approx 24\text{s}_{\text{PCIe}} + 31\text{s} 
 
 $$\widetilde{W}_{\text{int8}} = \mathcal{Q}_{\text{INT8,ConvRot}}\!\left(\mathcal{D}(W_{\text{int8}}) + \sum_i s_i B_i A_i\right)$$
 
-除白烧 `10–16s/步` 与 `~350 MiB` 缓存外，当 LoRA 幅度较弱时（如 `LMS @ 0.18` 或自训 LoRA），增量 $\|s B A\|$ 远小于底模通道 INT8 量化步长 $\Delta_q = \max|W_{\text{row}}|/127$，重定量化后被舍入噪声淹没：
+除白烧 `10–16s/步` 与 `~350 MiB` 缓存外，当 LoRA 幅度较弱时（如 `LMS @ 0.18` 或自训 LoRA），增量 $\lVert s B A \rVert$ 远小于底模通道 INT8 量化步长 $\Delta_q = \max|W_{\text{row}}|/127$，重定量化后被舍入噪声淹没：
 
 | 实现方式（`dasiwa blocks.0.attn.qkv_proj` + `LMS @ 0.18` vs 精确 FP32） | 余弦相似度 $\cos$ | 相对 $L_2$ 误差 |
 |---|---:|---:|
@@ -219,7 +219,7 @@ $$x_\sigma = (1 - \sigma) z_{\text{up}} + \sigma \varepsilon, \qquad v^*_{\text{
   $$v_{\text{tgt}}^{\text{clean}} = \underbrace{L_5(v_{\text{base}})}_{\text{100\% 锁死基座低频光影}} + \underbrace{\big(v^*_{\text{teacher}} - L_5(v^*_{\text{teacher}})\big)}_{\text{100\% 吸收教师 1080p 高频锐度}}$$
   在唯一全局最优点 $v_{\text{pred}}^* = v_{\text{tgt}}^{\text{clean}}$ 处，LoRA 学到的精确增量严格满足：
   $$\Delta v_{\text{LoRA}}^* = v_{\text{pred}}^* - v_{\text{base}} = \big(v^*_{\text{teacher}} - L_5(v^*_{\text{teacher}})\big) - \big(v_{\text{base}} - L_5(v_{\text{base}})\big) = \text{HP}_5\!\left(v^*_{\text{teacher}} - v_{\text{base}}\right)$$
-  同步**彻底砍掉高噪 `σ=0.85`**（改为 $\sigma \in [0.14, 0.62]$ + 35% 锚点 $\{0.54, 0.20\}$）并启用**按桶内样本数加权抽样**（$P(g) = |g| / \sum_j |g_j|$，把小桶占比从 `33.3%` 压至 `<4.5%`）。
+  同步**彻底砍掉高噪 `σ=0.85`**（改为 $\sigma \in [0.14, 0.62]$ + 35% 锚点 $\lbrace 0.54, 0.20 \rbrace$）并启用**按桶内样本数加权抽样**（$P(g) = |g| / \sum_j |g_j|$，把小桶占比从 `33.3%` 压至 `<4.5%`）。
 - **实测验证**：
   - 合成验证：低频油光偏置误差从 `0.1899` 压至 **`0.000464`（清除 `99.76%`）**，高频棋盘纹理几乎 100% 保留；
   - A100-80GB Stage-2 (`lora_run_v2_s2`, 72 样本 `22f+39f`, `mem_gb=65.2 GB`, `46.6s/step`) 实盘监控：从 `step_000200` 热启，**仅 25 步低频油光误差 `loss_lf` 即从 `0.745 / 0.872` 暴降至 `0.079`（洗油 `-91%`！）**。
@@ -255,7 +255,7 @@ $$x_\sigma = (1 - \sigma) z_{\text{up}} + \sigma \varepsilon, \qquad v^*_{\text{
 
 ### 8.1 非预量化（BF16 / W4A8 / W6A8）分头流式残差无混叠恒等式与显存界
 在 `streaming` 模式下，全 INT8 层会先将输入残差 $X \in \mathbb{R}^{S \times H}$ 一次性预量化为冻结快照 $(X_q, s_x)$，因此头组循环内直接原地更新 $X$ 不会污染后续头组。
-但对于 **BF16 边层**（如混合精度 `keepB0-1-49` 的 `blocks.{0,1,49}`）或 **分组量化层**（`W4A8` / `W6A8`），每组头 $g \in \{1,\dots,G\}$ 的 QKV 投影都需要即时从 $X$ 计算归一化输入 $\tilde{X} = \operatorname{AdaLN}(\operatorname{RMSNorm}(X))$。若在 $G \ge 2$ 时于第 1 组直接原地修改 $X^{(1)} = X + g_{\text{msa}} \odot (O_1 W_{\text{out},1}^\top + b_{\text{out}})$，则后续第 $g \ge 2$ 组读到的是已污染的 $X^{(g-1)}$，导致首层即发生非线性误差指数放大（画面退化为蓝绿马赛克噪点）。
+但对于 **BF16 边层**（如混合精度 `keepB0-1-49` 的 `blocks.{0,1,49}`）或 **分组量化层**（`W4A8` / `W6A8`），每组头 $g \in \lbrace 1,\dots,G \rbrace$ 的 QKV 投影都需要即时从 $X$ 计算归一化输入 $\tilde{X} = \mathrm{AdaLN}(\mathrm{RMSNorm}(X))$。若在 $G \ge 2$ 时于第 1 组直接原地修改 $X^{(1)} = X + g_{\text{msa}} \odot (O_1 W_{\text{out},1}^\top + b_{\text{out}})$，则后续第 $g \ge 2$ 组读到的是已污染的 $X^{(g-1)}$，导致首层即发生非线性误差指数放大（画面退化为蓝绿马赛克噪点）。
 
 本仓库在 [`_run_chunked_attention_dense`](../chunked_sage.py) 与 [`_run_chunked_attention_w4a8`](../chunked_sage.py) 中引入独立残差累加缓冲 $R \in \mathbb{R}^{S \times H}$（初值为 $0$），循环内只读 $X$、累加至 $R$，循环结束后一次性写回，保证严格代数等价（CUDA 实测 `hc=2/4` 与 `exact` 对比 $\cos = 1.000000$）：
 
@@ -272,15 +272,19 @@ $$\Delta M_{\text{save}} = b (I - H) S = 3{,}584\, S \;\text{bytes}\quad \big(S=
 ---
 
 ### 8.2 分组 ConvRot 量化（`W4A8` / `W6A8`）零拷贝头分组列切片对齐约束
-设分组量化权重 $W \in \mathbb{R}^{N \times K}$ 的量化位宽为 $B \in \{4, 6\}$、通道分组步长为 $g_q \in \{16, 32\}$、ConvRot Hadamard 块大小为 $g_c = 256$，打包后字节矩阵列宽为 $K_{\text{pack}} = K \cdot B / 8$。在 [`seamkit_ext/quant_fast_ops.py`](../seamkit_ext/quant_fast_ops.py) 中，对 `out_proj` 第 $g$ 组头区间 $[c_0, c_1)$ 执行零拷贝流式列切片严格无损的充要条件为：
+设分组量化权重 $W \in \mathbb{R}^{N \times K}$ 的量化位宽为 $B \in \lbrace 4, 6 \rbrace$、通道分组步长为 $g_q \in \lbrace 16, 32 \rbrace$、ConvRot Hadamard 块大小为 $g_c = 256$，打包后字节矩阵列宽为 $K_{\text{pack}} = K \cdot B / 8$。在 [`seamkit_ext/quant_fast_ops.py`](../seamkit_ext/quant_fast_ops.py) 中，对 `out_proj` 第 $g$ 组头区间 $[c_0, c_1)$ 执行零拷贝流式列切片严格无损的充要条件为：
 
-$$c_0 \equiv c_1 \equiv 0 \pmod{\operatorname{lcm}(g_c, g_q)}, \qquad (c_0 \cdot B) \equiv (c_1 \cdot B) \equiv 0 \pmod 8$$
+$$
+c_0 \equiv c_1 \equiv 0 \pmod{\mathrm{lcm}(g_c, g_q)}, \qquad (c_0 \cdot B) \equiv (c_1 \cdot B) \equiv 0 \pmod 8
+$$
 
 满足上述约束时，紧缩权重张量与分组缩放表的精确无损切片映射为：
 
-$$W_{\text{pack}}^{(g)} = W_{\text{pack}}\!\left[:,\; \frac{c_0 B}{8} : \frac{c_1 B}{8}\right], \qquad S_{\text{rel}}^{(g)} = S_{\text{rel}}\!\left[:,\; \frac{c_0}{g_q} : \frac{c_1}{g_q}\right]$$
+$$
+W_{\text{pack}}^{(g)} = W_{\text{pack}}\!\left[:,\; \frac{c_0 B}{8} : \frac{c_1 B}{8}\right], \qquad S_{\text{rel}}^{(g)} = S_{\text{rel}}\!\left[:,\; \frac{c_0}{g_q} : \frac{c_1}{g_q}\right]
+$$
 
-对于 MiniMax H3（$I = 7168,\; g_c = 256$），`W6A8`（$B = 6,\; g_q = 32$）在任意偶数头数分组（$g \in \{2,4,8,14,28\}$）下均有 $c_i$ 为 $256$ 的倍数，且 $256 \times 6 = 1536 \equiv 0 \pmod 8$，天然 100% 满足零拷贝流式切片条件，同时单模体积从 INT8 的 `20.59 GiB` 降至 `14.89 GiB`（精度保持 $\cos \approx 0.9997$，显著优于 `W4A8`）。
+对于 MiniMax H3（$I = 7168,\; g_c = 256$），`W6A8`（$B = 6,\; g_q = 32$）在任意偶数头数分组（$g \in \lbrace 2,4,8,14,28 \rbrace$）下均有 $c_i$ 为 $256$ 的倍数，且 $256 \times 6 = 1536 \equiv 0 \pmod 8$，天然 100% 满足零拷贝流式切片条件，同时单模体积从 INT8 的 `20.59 GiB` 降至 `14.89 GiB`（精度保持 $\cos \approx 0.9997$，显著优于 `W4A8`）。
 
 ---
 
@@ -295,15 +299,17 @@ $$\sigma_0 = 1.0000,\quad \sigma_1 = 0.9941,\quad \sigma_2 = 0.9874,\quad \dots,
 
 **关键推导**：由于高偏移 $s=12$ 将最后一步抬升至 $\sigma_{14} = 0.4615 > 0.30$，任何沿用二采经验设在 $\sigma < 0.30$ 的低噪收尾规则在单采下**永远不会触发**；若激进稀疏（`u_shape_fast`, $\tau = 1.45$, $\text{aug} = 0$）一路跑到第 14 步，Morton 64-token 块（$4\times 4$ DiT token $= 128 \times 128\text{ px}$ 网格边界）会在成片留下可测的水平像素阶跃（实测 $2.12\times$）。
 
-因此 [`singlepass_15_fast`](../seamkit_ext/step_schedule.py) 按 `shift=12` 精确区间分为四段（配 `sol_max_sigma = 0.992, sol_min_sigma = 0.55`）：
+因此 [`singlepass_15_fast`](../seamkit_ext/step_schedule.py) 按 `shift=12` 精确区间分为四段（配 `sol_max_sigma = 0.99, sol_min_sigma = 0.55`）：
 
-$$\mathcal{P}(\sigma) = \begin{cases}
-\text{100\% Dense (Sage2++)}, & \sigma > 0.992 \quad (\text{步 } 0\text{–}1\text{：纯噪构图与五官锁定}) \\
-\text{Uniform},\; \tau = \max(1.0,\; \tau_0 - 0.15),\; \text{aug} \ge 64, & 0.96 \le \sigma \le 0.992 \quad (\text{步 } 2\text{–}4\text{：结构定型}) \\
+$$
+\mathcal{P}(\sigma) = \begin{cases}
+\text{100\% Dense (Sage2++)}, & \sigma > 0.99 \quad (\text{步 } 0\text{–}1\text{：纯噪构图与五官锁定}) \\
+\text{Uniform},\; \tau = \max(1.0,\; \tau_0 - 0.15),\; \text{aug} \ge 64, & 0.96 \le \sigma \le 0.99 \quad (\text{步 } 2\text{–}4\text{：结构定型}) \\
 \text{U-Shape Balanced},\; \tau = \tau_0 + 0.05,\; \text{aug} \ge 64, & 0.76 \le \sigma < 0.96 \quad (\text{步 } 5\text{–}11\text{：中段提速不糊线}) \\
-\text{Uniform},\; \tau = \max(0.95,\; \tau_0 - 0.25),\; \text{dense } \{0,1,48,49\}, & 0.55 \le \sigma < 0.76 \quad (\text{步 } 12\text{–}13\text{：边缘锐化}) \\
+\text{Uniform},\; \tau = \max(0.95,\; \tau_0 - 0.25),\; \text{dense } \lbrace 0,1,48,49 \rbrace, & 0.55 \le \sigma < 0.76 \quad (\text{步 } 12\text{–}13\text{：边缘锐化}) \\
 \text{100\% Dense (Sage2++)}, & \sigma < 0.55 \quad (\text{末步 } 14\text{：彻底抹平 128px 块缝})
-\end{cases}$$
+\end{cases}
+$$
 
 实机 `W6A8 1920×1088` 15 步验证：该标定将 128px 水平块缝比从 `2.12×` 压降至 **`1.164×`**（低于纯稠密基准 `1.197×`），边缘上升宽度达 **`2.70 / 3.21 px`**。同时单采原生 1080p 从纯噪声生图时须固定 **`rope_hf_scale = 1.0`**（`1.2` 仅适用于二采 544p→1080p 超分）。
 
@@ -312,7 +318,9 @@ $$\mathcal{P}(\sigma) = \begin{cases}
 ### 8.4 8GB 零提交内存流式 `SafeCorrector`（`mmap_bf16_stream` + CUDA 双流异步预取）
 在 [`safe_corrector.py`](../safe_corrector.py) 中，外挂 2B Corrector 网络（55 层、原版 FP32 占 `7.44 GiB`）的 post-CFG 速度残差修正定义为：
 
-$$v = \frac{d - z}{\sigma}, \qquad r_{\text{applied}} = r \cdot \left(1 + \frac{\operatorname{RMS}(r)^2}{\big(\beta \cdot \max(\operatorname{RMS}(v),\, v_{\min})\big)^2 + \varepsilon}\right)^{-1/2}, \qquad d_{\text{corr}} = d + \sigma \cdot \alpha_{\text{str}} \cdot r_{\text{applied}}$$
+$$
+v = \frac{d - z}{\sigma}, \qquad r_{\text{applied}} = r \cdot \left(1 + \frac{\mathrm{RMS}(r)^2}{\big(\beta \cdot \max(\mathrm{RMS}(v),\, v_{\min})\big)^2 + \varepsilon}\right)^{-1/2}, \qquad d_{\text{corr}} = d + \sigma \cdot \alpha_{\text{str}} \cdot r_{\text{applied}}
+$$
 
 其中 $d$ 为视频去噪预测、$z$ 为当前带噪视频潜变量，$\beta = 0.5,\; v_{\min} = 10^{-3}$，音频流切片按字节严格透传不动。为同时解决 8GB 显存 OOM 与 32GB 内存挤爆问题，我们采用三项数学与系统设计：
 1. **精度分裂策略（解决“全 BF16 漂移数倍”陷阱）**：仅将 2D/3D 线性与卷积权重以 BF16 参与矩阵乘，所有 `LayerNorm`、`AdaLN` 调制、时间嵌入及主残差流累加严格保持 FP32。真实 55 层 `s3_corrector.safetensors` 实测与官方 FP32+autocast 余弦相似度达 **$\cos = 0.99957$**（相对 L2 仅 `2.98%`），与纯 FP32 达 **$\cos = 0.99933$**；
@@ -356,5 +364,9 @@ $$\hat{R}(\sigma) = \sum_{m=0}^{2} c_m\, T_m(\tilde{\sigma}), \qquad H_{\text{ou
    $$w_e(x_0) = \frac{\sum_{j=-6}^{6} |\nabla_x L(y_0, x_0 + j)|}{|\nabla_x L(y_0, x_0)| + \varepsilon}$$
    越接近理想阶跃边缘，$w_e$ 越小（实测真 1080p 动漫线稿 `p25 / 中位 ≈ 2.70 / 3.21 px`，而软化 720p 退化至 `3.61 / 4.25 px`）；
 3. **128px 块边界跳变比（$\rho_{128}$）**：统计 $y \equiv 127 \pmod{128}$（对应 $4\times 4$ DiT token 块边界）与非 64px 边界行的平均相邻行差之比：
-   $$\rho_{128} = \frac{\operatorname{mean}_{y \in \mathcal{B}_{128}} \|\bar{I}_{y+1} - \bar{I}_y\|_1}{\operatorname{mean}_{y \notin \mathcal{B}_{64}} \|\bar{I}_{y+1} - \bar{I}_y\|_1}$$
+
+   $$
+   \rho_{128} = \frac{\mathrm{mean}_{y \in \mathcal{B}_{128}} \lVert \bar{I}_{y+1} - \bar{I}_y \rVert_1}{\mathrm{mean}_{y \notin \mathcal{B}_{64}} \lVert \bar{I}_{y+1} - \bar{I}_y \rVert_1}
+   $$
+
    用于定量验证末步稠密收口是否彻底消缝（`2.12× → 1.164×`）。

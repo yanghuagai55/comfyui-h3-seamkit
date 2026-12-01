@@ -1,15 +1,15 @@
 # 示例工作流总览（v3.0）
 
-本目录提供面向 8GB–24GB 显卡（RTX 4060 8GB 实测 0 OOM、WDDM 防溢出自动显存分块 + 四相 Shifted-Morton 零接缝）的 **v3.0 Sulphur-3 原生 1080p 单采/双采工作流**、**v2.9 单窗主力工作流**，以及早期多窗硬切归档示例。
+本目录提供面向 8GB–24GB 显卡（RTX 4060 8GB 实测 0 OOM、WDDM 防溢出自动显存分块 + 四相 Shifted-Morton 零接缝）的 **v3.0 Sulphur-3 单采原生 1080p 工作流**、**v2.9 H3/`dasiwa` 单窗双采主力工作流**，以及早期多窗硬切归档示例。
 
-## 零、v3.0 Sulphur-3 原生 1080p 工作流（8GB 显存 / 32GB 内存开箱即用）
+## 零、v3.0 Sulphur-3 单采原生 1080p 工作流（8GB 显存 / 32GB 内存开箱即用）
 
-| 文件 | 模式与推荐底模 | 成片 | 推荐用途 |
-|---|---|---|---|
-| **[`workflow_sulphur3_singlepass_1080p_8gb.json`](workflow_sulphur3_singlepass_1080p_8gb.json)** | 单采 15 步 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`**（10s 推荐改 `0.98 MP` 跑 `1344×768`） | **★ v3.0 单采原生 1080p 主力可用版**：`shift=12` 四段无块缝步表（前 2 步+末步 100% dense，128px 块缝 `1.164×`）+ `rope_hf_scale=1.0` + 默认 `noCorr`（`strength=0`，改 `1.0` 一键开 `earlyCorr` 零 Commit 内存 `mmap_bf16_stream`）；`attention_mode` 切 `dense_sage` 即得 `V1` 最佳画质同款参数 |
-| **[`workflow_sulphur3_twopass_t8_strict_1080p_8gb.json`](workflow_sulphur3_twopass_t8_strict_1080p_8gb.json)** | T8 严格双采 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`** | 严格对齐 T8 双采链路 + 8GB 零提交内存四合一 `SafeCorrector`，一键切换无/前/后/双 Corrector |
+| 文件 | 实测状态 | 模式与推荐底模 | 成片 | 推荐用途 |
+|---|---|---|---|---|
+| **[`workflow_sulphur3_singlepass_1080p_8gb.json`](workflow_sulphur3_singlepass_1080p_8gb.json)** | **✅ 已实机测试** | 单采 15 步 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`**（10s 推荐改 `0.98 MP` 跑 `1344×768`） | **★ v3.0 单采原生 1080p 主力可用版**（已移除冗余提示词增强器与外部节点依赖）：`shift=12` 四段无块缝步表（前 2 步+末步 100% dense，128px 块缝 `1.164×`）+ `rope_hf_scale=1.0` + `SafeCorrector` 默认 Bypass 关闭（`noCorr`，无需下载 Corrector；选中 `#202/#203` 按 `Ctrl+B` 一键开 `earlyCorr` 零 Commit 内存 `mmap_bf16_stream`）；`#201 attention_mode` 切 `dense_sage` 即得 `V1` 最佳画质同款参数 |
 
-> **量化质量排序**：`INT8 + V1 dense_sage + noCorr`（画质天花板）> **`W6A8 (14.89 GiB) + singlepass_15_fast + noCorr`**（8GB/32GB 综合主力首推，113.4W 满血、零换页、锐度追平 dense）> 挂 `s3_corrector`（`earlyCorr` > 全程）≫ `W4A8`（**4-bit 质量太差，不推荐使用**）。
+> - **实测说明**：Sulphur-3 **单采**已在 RTX 4060 Laptop 8GB / 32GB RAM 上实测验证（INT8 5s 1080p 124f 全程通过；W6A8 15 步 1080p 22f 锐度 `ew=2.70/3.21px` 与 128px 块缝 `1.164×` 通过；113.4W 满血功耗与 99.8% 降换页通过；W6A8 5s/10s/15s 长时长完整出片计时待后续补测）。Sulphur-3 **双采工作流目前尚未实机端到端测试，暂未上传**。
+> - **量化质量排序**：`INT8 + V1 dense_sage + noCorr`（画质天花板）> **`W6A8 (14.89 GiB) + singlepass_15_fast + noCorr`**（8GB/32GB 综合主力首推，113.4W 满血、零换页、锐度追平 dense）> 挂 `s3_corrector`（`earlyCorr` > 全程）≫ `W4A8`（**4-bit 质量太差，不推荐使用**）。
 
 ## 一、v2.9 四套主力单窗工作流（推荐直接拖入 ComfyUI）
 
@@ -28,7 +28,7 @@
    - **真人 / 写实**：换 `minimax_h3_sol_sharp_v2_9_clean.safetensors`（强度 `0.60–0.75`）并 `Ctrl+B` 开启电影质感 LoRA。
    - 全部 v2.9 自训权重统一托管在 **[GitHub Releases · v2.9](https://github.com/yanghuagai55/comfyui-h3-seamkit/releases/tag/v2.9)**，下载后放入 `ComfyUI/models/loras/`。
 3. **10s / 15s 自动显存分块**：`#16/#18` 默认 **`head_chunks = 0`（自适应 WDDM 防溢出公式）** + **`sol_dense_blocks = "48-49"`**（叠四相 Shifted-Morton 双保险消缝），只需改 `#20 total_seconds = 15.0`，8GB 自动切 `hc=14`、`#36` 自动 2 段解码零 OOM。
-4. **32GB 内存与锁页内存说明**：Windows 下 ComfyUI 锁页内存上限为 `0.45 × 物理内存`（32GB 内存 = `14.2 GiB`）；20GB INT8 DiT + LoRA 吃满不回落约需 `16–18 GiB` 锁页内存（48–64GB RAM 最佳），32GB 跑片时建议关闭高占内存后台并保留 `--disable-async-offload`。
+4. **32GB 内存与锁页内存说明**：Windows 下 ComfyUI 锁页内存上限为 `0.45 × 物理内存`（32GB 内存 = `14.2 GiB`）；跑 **20GB INT8 底模** 时建议关闭高占内存后台并按需保留 `--disable-async-offload`，跑 **14.89GB W6A8 底模（v3.0 单采默认）** 时内存余量充足，建议**去掉 `--disable-async-offload`** 以释放 4060 `~113W` 满功耗。
 
 ---
 

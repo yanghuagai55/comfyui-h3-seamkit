@@ -4291,6 +4291,7 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                     "seamkit_accel_profile",
                     options=list(_seamkit.PROFILES),
                     default=_seamkit.DEFAULT_PROFILE,
+                    optional=True,
                     tooltip=(
                         "SeamKit 外接加速层总档位（零侵入，环境变量 H3_SEAMKIT_PATCH=0 可一键全关）：\n"
                         "• off：不启用任何 seamkit_ext 加速（旧工作流逐比特不变）；\n"
@@ -4304,6 +4305,7 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                     "sol_layer_schedule",
                     options=list(_VALID_SOL_SCHEDULES),
                     default="uniform",
+                    optional=True,
                     tooltip=(
                         "Sol-Attn 逐层 (tau, token_aug) 调度（仅 sol_attn_sparse + 非 off 档生效）：\n"
                         "• uniform：所有层用节点上的 sol_tau / sol_token_aug（与改动前逐比特一致）；\n"
@@ -4314,12 +4316,12 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                 ),
                 io.Int.Input(
                     "route3_bg_stride",
-                    default=1, min=1, max=4, step=1,
+                    default=1, min=1, max=4, step=1, optional=True,
                     tooltip="Route 3 + Sol-Attn 的背景抽帧步长。1 关闭联动；2–4 配合 Route3 Apply 和前景掩码使用。",
                 ),
                 io.Float.Input(
                     "route3_max_sigma",
-                    default=0.65, min=0.0, max=2.0, step=0.05,
+                    default=0.65, min=0.0, max=2.0, step=0.05, optional=True,
                     tooltip="Route 3 压缩的 sigma 上限。超过上限的步骤保留完整序列。",
                 ),
                 io.Combo.Input(

@@ -1,6 +1,6 @@
 # comfyui-h3-seamkit (v3.0)
 
-**面向 8GB 消费级显卡（RTX 4060 Laptop 实测单采 & 双采原生 1080p 与真 2.7K/3K，稳跑 `~113W` 满功耗、全程 0 OOM）的 MiniMax H3 / Sulphur-3 低显存单窗加速、高锐度推理与自蒸馏 LoRA 套件。** 同一套 `head_chunks=0` 显存求解器按 6/8/10/12/16/24GB 自动选档，A100 / H100 / 4090 / 5090 / RTX PRO 6000 走 `exact` 逐位一致路径。
+**面向 8GB 消费级显卡（RTX 4060 Laptop 实测：v2.9 H3 / `dasiwa` 双采原生 1080p 与真 2.7K/3K，以及 v3.0 Sulphur-3 单采原生 1080p 稳跑 `~113W` 满功耗、全程 0 OOM；v3.0 Sulphur-3 双采尚未实机测试、暂未上传）的 MiniMax H3 / Sulphur-3 低显存单窗加速、高锐度推理与自蒸馏 LoRA 套件。** 同一套 `head_chunks=0` 显存求解器按 6/8/10/12/16/24GB 自动选档，A100 / H100 / 4090 / 5090 / RTX PRO 6000 走 `exact` 逐位一致路径。
 
 > 推理节点、安全解码、零 Commit 内存流式 `SafeCorrector` 与 [`train/`](train/) 都在本仓库内完成，不改 `ComfyUI`、`ComfyUI-KJNodes`、`comfyui-minimax-h3-audio-T8` 源码。
 >
@@ -17,7 +17,7 @@
    - 修复非预量化层（如混合精度 `keepB0-1-49` 的 BF16 边层 `blocks.{0,1,49}` 及分组量化 `W6A8/W4A8`）在 `streaming + hc>=2` 下的残差原地覆写混叠问题（独立残差累加缓冲 `resid_target`，实测 `hc=2/4` 与 `exact` 余弦 **`cos = 1.000000`**）。
    - [`seamkit_ext/quant_fast_ops.py`](seamkit_ext/quant_fast_ops.py) 原生支持 `w6a8_int8`（`group_size=32, convrot=256`）与 `asym_w4a8_int8` 零拷贝头分组切片与 Track A2 `sol_attn_chunked` 流式注意。
 2. **`shift_video = 12` 单采四段稀疏标定（彻底抹平 128px 块缝）**：
-   - 修正 `singlepass_15_fast` 步表以匹配 `shift=12` 实际噪声轨迹（15 步末步 $\sigma_{14} = 0.4615$）：前 2 步（$\sigma > 0.992$）100% dense 定构图 → 中段温和 `u_shape_balanced + aug=64` → 低噪段（$0.55 \le \sigma < 0.76$）收紧 $\tau$ 并稠密化首尾块 `0-1,48-49` → **末步（$\sigma < 0.55$）强制 100% dense** 彻底消除 $4\times 4$ DiT token（`128×128 px`）块缝。`W6A8` 原生 1080p 实测 128px 块缝降至 **`1.164×`**，1:1 边缘宽度达 **`2.70 / 3.21 px`**。
+   - 修正 `singlepass_15_fast` 步表以匹配 `shift=12` 实际噪声轨迹（15 步末步 $\sigma_{14} = 0.4615$）：前 2 步（$\sigma > 0.99$）100% dense 定构图 → 中段温和 `u_shape_balanced + aug=64` → 低噪段（$0.55 \le \sigma < 0.76$）收紧 $\tau$ 并稠密化首尾块 `0-1,48-49` → **末步（$\sigma < 0.55$）强制 100% dense** 彻底消除 $4\times 4$ DiT token（`128×128 px`）块缝。`W6A8` 原生 1080p 实测 128px 块缝降至 **`1.164×`**，1:1 边缘宽度达 **`2.70 / 3.21 px`**。
    - **单采原生 1080p 必须保持 `rope_hf_scale = 1.0`**（`1.2` 仅适用于 544p→1080p 二采超分）。
 3. **8GB 零提交内存流式 `SafeCorrector`（`mmap_bf16_stream` + CUDA 双流异步预取）**：
    - 新增 [`safe_corrector.py`](safe_corrector.py)（`MiniMaxH3SafeCorrectorLoader` / `MiniMaxH3SafeCorrectorApply`）：支持从只读 `safetensors` 映射逐块流式执行（**`0.00 GiB` Private Commit 内存**、单块显存 `~68 MiB`）、独立 CUDA `copy_stream` 异步预取下一块、`SageAttention2++ (D=64)` 自注意力加速，LayerNorm/调制/残差严格留 FP32，与官方 FP32+autocast 余弦 **`cos = 0.99957`**。
@@ -39,7 +39,7 @@
 | **❌ 不推荐** | **`W4A8` (`10.65 GiB`, 4-bit)** | **质量太差，不想用** —— 4-bit 量化噪点与边缘发糙明显，叠加稀疏注意力后二次元线稿和纹理涂抹严重；虽然功耗和内存好看，但画质不达标，**直接换 W6A8** | — |
 
 > **如何一键切到最顶级的 `V1` 同款画质参数？**
-> 直接拖入 [`examples/workflow_sulphur3_singlepass_1080p_8gb.json`](examples/workflow_sulphur3_singlepass_1080p_8gb.json)——工作流里 `rope_hf_scale=1.0`、`attn_temp_scale=1.0`、`step_cache_mode="off"`、`Corrector strength=0 (noCorr)` 已全部对齐 `V1` 最佳参数；想要极限无损画质只需把 `#201 MiniMaxH3ChunkedSageAttentionPatch` 的 `attention_mode` 从 `sol_attn_sparse` 切为 **`dense_sage`** 即可。
+> 直接拖入 [`examples/workflow_sulphur3_singlepass_1080p_8gb.json`](examples/workflow_sulphur3_singlepass_1080p_8gb.json)——工作流里 `rope_hf_scale=1.0`、`attn_temp_scale=1.0`、`step_cache_mode="off"`、`SafeCorrector` 默认 Bypass 关闭（`noCorr`，无需下载 `s3_corrector.safetensors`）已全部对齐 `V1` 最佳参数；想要极限无损画质只需把 `#201 MiniMaxH3ChunkedSageAttentionPatch` 的 `attention_mode` 从 `sol_attn_sparse` 切为 **`dense_sage`** 即可。
 
 ---
 
@@ -47,8 +47,8 @@
 
 1. **分块 QKV + WDDM 防溢出显存求解器（`MiniMaxH3ChunkedSageAttentionPatch`）**
    - Token 分块 ConvRot 预量化、头分组零拷贝、首尾 FP32 I/O 分块。`streaming` 去掉整段 `[S, 7168]` 输出缓冲：10s `864p` 激活从 `6.70 GiB` 降到 **`1.98 GiB`**，15s 原生 1080p（负载 `756.2`）单窗 0 OOM。
-   - `head_chunks=0` 时在均匀 ConvRot 档 `{1, 2, 4, 7, 14, 28}` 里选最快且放进激活预算的档。预算 \(B_{\text{act}}=\max(2.0\text{ GiB},\;0.88\,V-0.90\text{ GiB})\)。8GB 上预算是 **`6.14 GiB`**：10s 1080p 取 `hc=4, token_chunk=16384`（`6.00 GiB`），15s 1080p 取 `hc=14`（`5.20 GiB`）。同卡上 `15s hc=7`（`6.64 GiB`）会把专用显存顶到 `7.6/8.0 GB`，WDDM 静默溢到系统内存（不报 OOM，功耗掉到约 `29W`）。
-   - `out_proj_mode=auto`：序列 \(\le 64\text{k}\) 或显存 \(\ge 16\text{GB}\) 走 `exact`（与 KJ SageAttention2++ 逐位一致）；8–12GB 长序列走 `streaming`。
+   - `head_chunks=0` 时在均匀 ConvRot 档 `{1, 2, 4, 7, 14, 28}` 里选最快且放进激活预算的档。预算 $B_{\text{act}}=\max(2.0\text{ GiB},\;0.88\,V-0.90\text{ GiB})$。8GB 上预算是 **`6.14 GiB`**：10s 1080p 取 `hc=4, token_chunk=16384`（`6.00 GiB`），15s 1080p 取 `hc=14`（`5.20 GiB`）。同卡上 `15s hc=7`（`6.64 GiB`）会把专用显存顶到 `7.6/8.0 GB`，WDDM 静默溢到系统内存（不报 OOM，功耗掉到约 `29W`）。
+   - `out_proj_mode=auto`：序列 $\le 64\text{k}$ 或显存 $\ge 16\text{GB}$ 走 `exact`（与 KJ SageAttention2++ 逐位一致）；8–12GB 长序列走 `streaming`。
    - v2.7 三刀仍在：一采也走 ChunkedSage（去掉 200 层 INT8 反量化，约 `-60s`）；自训 LoRA 下全步稀疏 `sol_min_sigma=0`（约 `-85s`）；`token_chunk_size=16384` 把 `streaming` 残差读写降到约 `1/3.5`（约 `-40s`）。8GB 10s 上求解器选出的就是 `hc=4`。
 
 2. **四相 Shifted-Morton + 末两层稠密收口**
@@ -61,7 +61,7 @@
    - 社区去油胶片 LoRA 保留 `adaln_proj`，与自训 200 层、`0 adaln` 的保锐 LoRA 并挂。`train/slice_lora_stylekeep.py` 按层切 MLP：`action_stylekeep` 专为二次元武戏/高速运动设计（MLP 早/中/晚层 `0.30 / 0.70 / 0.25`，释放中层动作结构重建力同时锁住首尾笔触），`stylekeep` 留给二次元日常文戏细线（`0.25 / 0.45 / 0.15`），`clean` 给真人抗油（`0–35` 层 `0.80`，`36–49` 层 `0.30`），`attn_only` 去掉全部 MLP。
 
 4. **Split-Band RoPE、Sol-H3-VAE 安全解码与流式 3K 超分落盘**
-   - `rope_hf_scale` 只放大视频空间高频：\((\sqrt{WH}/1024)^{0.80}\)。工作流里 `1.30MP → 1.10`，原生 1080p `→ 1.28`，武戏 1080p `→ 1.20`。自训 LoRA 下 `attn_temp_scale` 收到 `1.02`（武戏工作流为 `1.0`）。
+   - `rope_hf_scale` 只放大视频空间高频：$(\sqrt{WH}/1024)^{0.80}$。工作流里 `1.30MP → 1.10`，原生 1080p `→ 1.28`，武戏 1080p `→ 1.20`。自训 LoRA 下 `attn_temp_scale` 收到 `1.02`（武戏工作流为 `1.0`）。
    - `MiniMaxH3SafeAVDecode`：10s 1080p 及以下单遍解码；潜空间 token 超过 `630000`（15s/20s 1080p）时按 5-latent 网格分段，重叠块上交叉融合。
    - `MiniMaxH3StreamingVSRSave`（[`vsr_stream_save.py`](vsr_stream_save.py)）：逐帧执行与原版 `RelayFlash` 逐位一致的超分解码并直通 `ffmpeg` 封装 H.264/AAC MP4，彻底省去原版 `VSRDecode` 一次性分配 `14.7–21.9 GiB` 连续 FP32 内存导致的 32GB 宿主机崩溃，峰值额外内存 `< 0.2 GiB`。
 
@@ -76,12 +76,15 @@
 
 日常拖 [`examples/`](examples/) 里的 JSON。
 
-### v3.0 Sulphur-3 / MiniMax H3 单采 & 双采工作流（开箱即用）
+### v3.0 Sulphur-3 / MiniMax H3 单采工作流（开箱即用）
 
-| 工作流 | 模式与推荐底模 | 成片 | 特点与用途 |
-|---|---|---|---|
-| **[`workflow_sulphur3_singlepass_1080p_8gb.json`](examples/workflow_sulphur3_singlepass_1080p_8gb.json)** | 单采 15 步 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`**（或改 `0.98 MP` 跑 `1344×768`） | **★ v3.0 单采原生 1080p 主力可用版**：默认 `singlepass_15_fast`（`shift=12` 标定，前 2 步+末步 100% dense 去 128px 缝）+ `rope_hf_scale=1.0` + `noCorr`（`strength=0`，改 `1.0` 一键开 `earlyCorr` 零 Commit 内存 `mmap_bf16_stream`）；把 `attention_mode` 切 `dense_sage` 即得 `V1` 最高画质同款参数 |
-| **[`workflow_sulphur3_twopass_t8_strict_1080p_8gb.json`](examples/workflow_sulphur3_twopass_t8_strict_1080p_8gb.json)** | T8 严格双采 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`** | 严格按 T8 双采拓扑 + 8GB 流式四合一 `SafeCorrector (mmap_bf16_stream)`，一键切换无/前/后/双 Corrector |
+| 工作流 | 实测状态 | 模式与推荐底模 | 成片 | 特点与用途 |
+|---|---|---|---|---|
+| **[`workflow_sulphur3_singlepass_1080p_8gb.json`](examples/workflow_sulphur3_singlepass_1080p_8gb.json)** | **✅ 已实机测试** | 单采 15 步 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`**（10s 可改 `0.98 MP` 跑 `1344×768`） | **★ v3.0 单采原生 1080p 主力可用版**（已精简去掉提示词增强器与冗余节点）：默认 `singlepass_15_fast`（`shift=12` 标定，前 2 步+末步 100% dense 去 128px 缝）+ `rope_hf_scale=1.0` + `SafeCorrector` 默认 Bypass 关闭（`noCorr`，无需下载 Corrector 权重；选中 `#202/#203` 按 `Ctrl+B` 一键开 `earlyCorr` 零 Commit 内存 `mmap_bf16_stream`）；把 `#201` `attention_mode` 切 `dense_sage` 即得 `V1` 最高画质同款参数 |
+
+> **实测进度如实说明**：
+> - **Sulphur-3 单采（已测）**：RTX 4060 Laptop 8GB / 32GB RAM 上已实机验证 INT8 5s 1080p（124f）端到端跑通；W6A8（`14.89 GiB`）15 步 1080p 22f 1:1 锐度 `ew=2.70/3.21 px` 与 128px 块缝 `1.164×`（完全消除）通过；90 秒持续监控稳跑 `113.4W` 满功耗、`100.0% SM`、硬换页下降 `99.8%`（注：W6A8 5s/10s/15s 长时长完整出片计时待后续补测）。
+> - **Sulphur-3 双采（未测，暂未上传）**：基于 Sulphur-3 的双采工作流目前**尚未完成实机端到端测试**，为避免误导已暂不上传至 `examples/`，待后续实机验证通过后再发布；下表的 **v2.9 H3 / `dasiwa` 双采工作流**均已完整实机验证。
 
 ### v2.9 DaSiWa / H3 双采保锐工作流
 
@@ -162,8 +165,34 @@
    ```
    `--preset` 还可以是 `stylekeep`、`clean` 或 `attn_only`。
 4. 大显存卡保持 `out_proj_mode=auto`、`head_chunks=0`，求解器会落到 `exact` 和小 `hc`。
-5. 8GB + 32GB 内存若报 `hostbuf_grow`：运行 `tools/pinned_memory_patch.py`，选预设 **`stable`**（pinned 比例 `0.45`，并写入 `--disable-async-offload`），然后重启 ComfyUI。
-6. 拍 15s：三套主力工作流只改上游 Plan 的 `total_seconds=15`。8GB 会自动用 `hc=14`，解码节点按 5-latent 分段。
+5. 8GB + 32GB 内存与异步卸载建议：
+   - 跑 **W6A8 (`14.89 GiB`)**（v3.0 Sulphur-3 单采默认）时内存余量充足，**建议去掉 `--disable-async-offload`** 以启用 ComfyUI 原生 2-stream 异步权重卸载、释放 4060 `~113W` 满功耗；
+   - 跑 **20GB INT8 底模** 若在 32GB 内存上遇到 `hostbuf_grow`，再运行 `tools/pinned_memory_patch.py` 选预设 **`stable`**（pinned 比例 `0.45`，写入 `--disable-async-offload`）后重启 ComfyUI。
+6. 拍 15s：三套 v2.9 主力工作流只改上游 Plan 的 `total_seconds=15`。8GB 会自动用 `hc=14`，解码节点按 5-latent 分段。
+
+---
+
+## 可选原生 CUDA 加速组件（无需手动编译，不编译自动降级）
+
+本仓库在 [`csrc/`](csrc/) 下附带 **2 个可选的独立 CUDA C++17 源码文件**（零 PyTorch C++ ABI 耦合，仅通过 `ctypes` C ABI 调用）：
+
+| 可选 CUDA 源文件 | 加载模块 | 作用 | 不编译时的自动降级路径（零报错） |
+|---|---|---|---|
+| **[`csrc/rot_lora_cuda.cu`](csrc/rot_lora_cuda.cu)** | [`rot_lora_ops.py`](rot_lora_ops.py) | ConvRot-256 旋转域 `INT8 × BF16` 融合 LoRA 下投影与 Radix-4 Hadamard 核（WMMA BF16 Tensor Core），挂 LoRA 跑 INT8 底模时省去重复读取未旋转 BF16 激活 | **`cuda`（编译产物 `.dll/.so`）→ `triton`（`@triton.jit` 融合内核，Windows 无 MSVC 或 AMD ROCm 自动走此路）→ `eager`（分块 PyTorch 纯张量回退）** |
+| **[`csrc/swiglu_convrot_cuda.cu`](csrc/swiglu_convrot_cuda.cu)** | [`seamkit_ext/swiglu_convrot_ops.py`](seamkit_ext/swiglu_convrot_ops.py) | 单遍共享内存融合 `SwiGLU + ConvRot-256 + 行级 INT8 量化`（Track E5a），避免 `[M, 14336]` BF16 中间态落盘显存 | **优先用已安装 `comfy_kitchen` 原生 `input_act="swiglu"` → `cuda`（本文件 `.dll/.so`）→ 自动降级至 `chunked_sage.py` 标准 Triton/PyTorch 分块 `_swiglu_chunk` + 常规 INT8 线性层（独立调用回退 `swiglu_convrot_int8_eager`）** |
+
+- **完全可选、免折腾**：
+  - **什么都不装 / 不编译**：即使本机没有 CUDA Toolkit（`nvcc`）或 Windows MSVC `cl.exe`（或使用 AMD ROCm），SeamKit 会静默自动降级到上述 `comfy_kitchen` / `Triton` / `PyTorch` 路径，**所有节点与工作流照常运行、数值完全等价、不崩溃不报错**。
+  - **自动按需编译缓存**：若本机配置了 `CUDA_HOME` / `CUDA_PATH`（或 `PATH` 中有 `nvcc`）以及宿主机编译器（Windows Visual Studio `vcvars64.bat` / `cl.exe`，或 Linux `g++`），首次触发对应算子时会自动按当前 GPU 架构（`sm_XX`）编译并缓存到 `build/` 目录（`rot_lora_cuda_sm<arch>_<sha>.dll/.so`、`swiglu_convrot_sm<arch>_<sha>.dll/.so`），后续启动直接复用。
+- **可选：一键检测当前后端 / 手动触发预编译**：
+  ```bash
+  PYTHONPATH=. python -c "import rot_lora_ops as r; from seamkit_ext import swiglu_convrot_ops as s; print('rot_lora:', r.get_rot_lora_active_backend(), '| swiglu_convrot:', s.active_backend())"
+  ```
+  如需排查或手动编译（Linux 示例，将 `89` 换为你的显卡算力如 3090=`86`、4060/4090=`89`、5090=`120`；Windows 需在 x64 Native Tools 命令行下加 `-Xcompiler "/utf-8 /MD" -allow-unsupported-compiler` 并输出 `.dll`）：
+  ```bash
+  nvcc -O3 -std=c++17 -Xcompiler -fPIC -shared -gencode arch=compute_89,code=sm_89 csrc/rot_lora_cuda.cu -o build/rot_lora_cuda.so
+  nvcc -O3 -std=c++17 -Xcompiler -fPIC -shared -gencode arch=compute_89,code=sm_89 csrc/swiglu_convrot_cuda.cu -o build/swiglu_convrot.so
+  ```
 
 ---
 
@@ -191,15 +220,17 @@
 comfyui-h3-seamkit/
 ├── chunked_sage.py                 # 分块 QKV、BF16/W6A8/W4A8 流式、BF16 LoRA、Sol-Attn、显存求解器
 ├── safe_corrector.py               # 8GB 零提交内存 mmap 流式 SafeCorrector + 双流异步预取
+├── rot_lora_ops.py                 # 旋转域 INT8×BF16 LoRA 加载器（CUDA → Triton → PyTorch 自动降级）
 ├── sol_vae_decode.py               # Sol-H3-VAE 安全分块解码
 ├── vsr_stream_save.py              # 流式 RelayVSR Flash 解码直出 MP4（32GB 防内存 OOM）
 ├── h3_upscale.py                   # 二采执行与 [SeamKit] 日志
-├── seamkit_ext/                    # Track A2 流式、Track B W6A8/W4A8、shift=12 步表、StepCache、WDDM/RAM 护栏
+├── csrc/                           # 可选原生 CUDA 源码（rot_lora_cuda.cu / swiglu_convrot_cuda.cu，不编译自动降级）
+├── seamkit_ext/                    # Track A2 流式、Track B W6A8/W4A8、shift=12 步表、StepCache、WDDM/RAM 护栏、E5a SwiGLU
 ├── nodes.py / nodes_firstpass.py   # 上下游规划、一采采样
 ├── nodes_latent_cache.py           # AV latent 存读
 ├── hardcut_math.py / bridge.py     # 帧网格与 T8 运行时桥
 ├── train/                          # 教师、train_h3_lora.py、评测、slice_lora_stylekeep.py
-├── examples/                       # v3.0 Sulphur-3 单采/双采 1080p 工作流 + v2.9 工作流 + 归档
+├── examples/                       # v3.0 Sulphur-3 单采 1080p 工作流 + v2.9 工作流 + 归档
 ├── tests/ & route3/tests/          # 单元测试与回归测试
 ├── docs/                           # 核心原理、数学公式、架构白皮书与使用指南
 └── tools/                          # convert_h3_quant、pinned_memory_patch、切镜/缓存/接缝分析

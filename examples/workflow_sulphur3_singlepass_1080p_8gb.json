@@ -1,11 +1,11 @@
 {
-  "last_link_id": 343,
+  "last_link_id": 345,
   "nodes": [
     {
       "outputs": [],
       "color": "#222",
       "widgets_values": [
-        "## Sulphur-3 + MiniMax H3 单采原生 1080p（8GB 显存 / 32GB 内存可用版 · SeamKit v3.0）\n\n**实机硬件验证**：RTX 4060 Laptop 8GB VRAM / 32GB RAM（Windows 11 WDDM），稳定 `~113W` 满功耗、零 OOM、1080p 原生 1:1 锐度 `ew=2.70/3.21px`、128px 块缝 `1.164x`（完全消除）。\n\n### 快速上手（拖入即用）\n1. **推荐底模（`UNETLoader`）**：`Sulphur-3_ref2va_w6a8.safetensors`（14.89 GiB，6-bit `w6a8_int8` 精度 `cos≈0.9997`，32GB 内存零硬盘换页，兼顾画质与速度；若显存/内存充裕也可切回 INT8/BF16）。\n2. **推荐 VAE / TE**：\n   - 视频 VAE：`minimax_h3_sol_vae_fp16.safetensors`\n   - 音频 VAE：`minimax_h3_audio_vae_fp32.safetensors`\n   - 文本编码器：`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`（`type = minimax`）\n3. **默认参数已按 `shift_video = 12` 单采标定**：\n   - `MiniMaxH3ChunkedSageAttentionPatch`：`head_chunks=0`（自动显存求解）、`sol_step_profile=singlepass_15_fast`（前 2 步 `σ>0.992` 全注意力定构图 → 中段温和 `u_shape_balanced + aug=64` → 末步 `σ<0.55` 强制 100% dense 去 128px 块缝）、`rope_hf_scale=1.0`、`step_cache_mode=off`。\n   - **Corrector 一键切换（`MiniMaxH3SafeCorrectorApply`）**：\n     - 默认 `strength = 0.0`（`noCorr`）：**二次元动漫最锐利、最快**，零对比度洗白；\n     - 真人长片若动作需要稳帧：把 `strength` 改为 `1.0` 即可启用 `earlyCorr`（已预设 `start_step=0, end_step=4, interval=2, always_correct_last=False`，加载器使用零 Commit 内存的 `mmap_bf16_stream` + CUDA 双流异步预取）。\n4. **时长与分辨率**：\n   - 5s 原生 1080p：`1920×1088`（`ResolutionSelector` `2.0 MP`），`duration = 5`（124 帧）；\n   - 10s 甜点高清：`1344×768`（`0.98 MP`），`duration = 10`（243 帧）；\n   - 8GB 满血释放功耗提示：32GB 内存用 W6A8 模型时，可将 ComfyUI 启动参数里的 `--disable-async-offload` 去掉以启用原生 2-stream 异步权重卸载（实测 4060 功耗从 ~99W 升至 113.4W 满血、硬换页下降 99.8%）。\n"
+        "## Sulphur-3 + MiniMax H3 单采原生 1080p（8GB 显存 / 32GB 内存可用版 · SeamKit v3.0）\n\n**实机验证状态**：✅ 已在 RTX 4060 Laptop 8GB / 32GB RAM（Windows 11 WDDM）实测跑通单采链路：INT8 5s 1080p (124f) 端到端通过；W6A8 (`14.89 GiB`) 15 步 1080p 实测 1:1 锐度 `ew=2.70/3.21px`、128px 块缝 `1.164×`（完全消除）、稳定 `113.4W` 满功耗与 `100% SM`、零 OOM。\n\n### 快速上手（拖入即用，无需提示词增强器、无需下载 Corrector）\n1. **推荐底模（`UNETLoader`）**：`Sulphur-3_ref2va_w6a8.safetensors`（14.89 GiB，6-bit `w6a8_int8` 精度 `cos≈0.9997`，32GB 内存零硬盘换页，兼顾画质与速度；内存 48–64GB 追求极限画质可切 INT8 ConvRot；**不推荐 W4A8，4-bit 画质太差**）。\n2. **推荐 VAE / TE**：\n   - 视频 VAE：`minimax_h3_sol_vae_fp16.safetensors`\n   - 音频 VAE：`minimax_h3_audio_vae_fp32.safetensors`\n   - 文本编码器：`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`（`type = minimax`）\n3. **默认参数已按 `shift_video = 12` 单采标定**：\n   - `#201 MiniMaxH3ChunkedSageAttentionPatch`：`head_chunks=0`（自动显存求解）、`sol_step_profile=singlepass_15_fast`（前 2 步 `σ>0.99` 全稠密定构图 → 中段温和 `u_shape_balanced + aug=64` → 末步 `σ<0.55` 强制 100% dense 去 128px 块缝）、`rope_hf_scale=1.0`、`attn_temp_scale=1.0`、`step_cache_mode=off`。\n   - **一键切 `V1` 最高画质无损模式**：仅需把 `#201` 的 `attention_mode` 从 `sol_attn_sparse` 改为 **`dense_sage`**。\n   - **可选 `earlyCorr`（`#202 / #203` 默认 Bypass 关闭）**：二次元动漫建议保持关闭（`noCorr` 线条最锐、零洗白，且无需下载 `s3_corrector.safetensors`）；真人长片若需前段稳动作，选中 `#202` 与 `#203` 按 `Ctrl+B` 即可一键开启（已预设 `mmap_bf16_stream` 零 Commit 内存 + `end_step=4, interval=2`）。\n4. **时长、参考图与功耗提示**：\n   - 参考图：默认使用 `#137 参考图 1`；需多参考图时对 `#151 / #152` 按 `Ctrl+M` 取消静音并上传图片。\n   - 5s 原生 1080p：`ResolutionSelector` `2.0 MP`（`1920×1088`）+ `duration = 5`；10s 甜点高清：改为 `0.98 MP`（`1344×768`）+ `duration = 10`。\n   - 32GB 内存跑 W6A8 时，建议去掉 ComfyUI 启动参数里的 `--disable-async-offload` 以启用原生 2-stream 异步权重卸载、释放 4060 `~113W` 满功耗。"
       ],
       "inputs": [],
       "flags": {},
@@ -14,12 +14,12 @@
       "mode": 0,
       "bgcolor": "#000",
       "size": [
-        450,
-        876.703125
+        500,
+        880
       ],
       "pos": [
-        -2030,
-        4850
+        -2040,
+        4660
       ],
       "id": 116,
       "properties": {
@@ -43,12 +43,12 @@
       "mode": 0,
       "bgcolor": "#000",
       "size": [
-        440,
+        450,
         740
       ],
       "pos": [
-        -2500,
-        4850
+        -2520,
+        4660
       ],
       "id": 117,
       "properties": {
@@ -684,8 +684,8 @@
         74
       ],
       "pos": [
-        -1304.3365353362706,
-        5986.738098392479
+        -1490,
+        5930
       ],
       "widgets_values": [
         "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17"
@@ -746,8 +746,8 @@
         512
       ],
       "pos": [
-        -1890,
-        5830
+        -1900,
+        5610
       ],
       "id": 140,
       "properties": {
@@ -763,7 +763,7 @@
         {
           "name": "STRING",
           "links": [
-            314
+            344
           ],
           "label": "STRING",
           "type": "STRING",
@@ -772,7 +772,7 @@
       ],
       "color": "#322",
       "widgets_values": [
-        "素材指代：将图1中的女性定义为主体1，仅参考人物五官与发型，不使用图片背景。\n\n一句话概述：\n15秒竖屏MV：主体1（美丽的年轻日本女性，乌黑长直发，皮肤白皙）在现代都市公交站台随音乐摆出一系列又酷又可爱的姿势，超动感快节奏剪辑风格，极低角度、荷兰角与疯狂手持运镜，配合甩镜、径向模糊与过曝闪白转场。\n\n分镜情节（节奏极快，段与段之间以甩镜、闪白硬切衔接）：\n0-1秒：径向爆炸式开场，瞬间对焦到坐在长椅上的主体1，极低角度、画面大幅右倾的荷兰角；随即甩镜模糊，切至鱼眼极低角度特写，她的脚尖轻点路面，镜头快速推进。\n1-2秒：向上甩镜切至面部特写，机位倾斜45度，她优雅甩发，目光看向别处，表情酷而疏离；段末纯白过曝闪光扫过全屏。\n2-3秒：手持镜头疯狂环绕，她单手托腮、神情无聊，背景车流拖成光带；急推变焦（crash zoom）猛推向她的双眼，她突然眨眼，绽放明亮可爱的笑容。\n3-4秒：快速下摇，特写她的手指在膝盖上敲出节奏；强烈运动模糊横摇，切至侧面中景。\n4-5秒：极低角度仰拍，她低头看向镜头，长发俏皮垂落；快速拉远展现整个站台，她起身、一手轻扶站牌，摆出自信酷感的姿势。\n\n\n光影与色调：\n明亮通透的城市自然光，主体面部受光柔和干净；冷调都市灰蓝为基底，点缀暖色高光与车流彩色光带；浅景深、高对比，MV质感。\n\n声音设计：\n环境声：城市车流、远处警笛与风声，音量压低并随剪辑切碎。\n音效：<甩镜与急推变焦的呼啸声>、<脚尖点地的轻响>，与每一次转场精准同步。\n音乐：（超高速、激进的电子碎拍曲目，厚重失真的贝斯线，鼓点与军鼓击打与甩镜、急推变焦、径向模糊转场完美卡点，驱动全片剪辑节奏。）\n无人声台词。\n\n全局要求：\n全程保持主体1的五官、发型与公交站台场景一致；转场统一使用甩镜、径向转场或过曝闪白；不要字幕，不要水印。"
+        "将<Picture 1>中的少女定义为主体1，完整保留其发色、发型、五官与服饰细节。\n16:9电影级高精细二次元动画镜头（5秒）：黄昏金色逆光洒满校园天台，微风吹动主体1的长发与衣角，她站在铁丝网栏杆旁缓缓回眸望向镜头，眼眸清澈灵动，随后绽放自然微笑并轻抬右手拂过颊边碎发；镜头从右侧中近景平稳缓推至面部特写，背景云层与远处城市轮廓柔和虚化，线条利落干净，赛璐璐光影通透自然。\n声音设计：轻柔的黄昏微风声与远处隐约的放学钟声，配温暖清澈的钢琴与弦乐轻音乐，无人声台词。\n画面干净无字幕、无水印。"
       ],
       "inputs": [
         {
@@ -787,16 +787,16 @@
       ],
       "flags": {},
       "type": "PrimitiveStringMultiline",
-      "title": "Input Text (Prompt)",
+      "title": "提示词输入 (Input Text / Prompt)",
       "mode": 0,
       "bgcolor": "#533",
       "size": [
-        370,
-        390
+        520,
+        320
       ],
       "pos": [
-        -2367.6139350708454,
-        6261.062920717312
+        -1490,
+        6100
       ],
       "id": 138,
       "properties": {
@@ -805,7 +805,7 @@
       },
       "order": 8,
       "widgets_values_named": {
-        "value": "素材指代：将图1中的女性定义为主体1，仅参考人物五官与发型，不使用图片背景。\n\n一句话概述：\n15秒竖屏MV：主体1（美丽的年轻日本女性，乌黑长直发，皮肤白皙）在现代都市公交站台随音乐摆出一系列又酷又可爱的姿势，超动感快节奏剪辑风格，极低角度、荷兰角与疯狂手持运镜，配合甩镜、径向模糊与过曝闪白转场。\n\n分镜情节（节奏极快，段与段之间以甩镜、闪白硬切衔接）：\n0-1秒：径向爆炸式开场，瞬间对焦到坐在长椅上的主体1，极低角度、画面大幅右倾的荷兰角；随即甩镜模糊，切至鱼眼极低角度特写，她的脚尖轻点路面，镜头快速推进。\n1-2秒：向上甩镜切至面部特写，机位倾斜45度，她优雅甩发，目光看向别处，表情酷而疏离；段末纯白过曝闪光扫过全屏。\n2-3秒：手持镜头疯狂环绕，她单手托腮、神情无聊，背景车流拖成光带；急推变焦（crash zoom）猛推向她的双眼，她突然眨眼，绽放明亮可爱的笑容。\n3-4秒：快速下摇，特写她的手指在膝盖上敲出节奏；强烈运动模糊横摇，切至侧面中景。\n4-5秒：极低角度仰拍，她低头看向镜头，长发俏皮垂落；快速拉远展现整个站台，她起身、一手轻扶站牌，摆出自信酷感的姿势。\n\n\n光影与色调：\n明亮通透的城市自然光，主体面部受光柔和干净；冷调都市灰蓝为基底，点缀暖色高光与车流彩色光带；浅景深、高对比，MV质感。\n\n声音设计：\n环境声：城市车流、远处警笛与风声，音量压低并随剪辑切碎。\n音效：<甩镜与急推变焦的呼啸声>、<脚尖点地的轻响>，与每一次转场精准同步。\n音乐：（超高速、激进的电子碎拍曲目，厚重失真的贝斯线，鼓点与军鼓击打与甩镜、急推变焦、径向模糊转场完美卡点，驱动全片剪辑节奏。）\n无人声台词。\n\n全局要求：\n全程保持主体1的五官、发型与公交站台场景一致；转场统一使用甩镜、径向转场或过曝闪白；不要字幕，不要水印。"
+        "value": "将<Picture 1>中的少女定义为主体1，完整保留其发色、发型、五官与服饰细节。\n16:9电影级高精细二次元动画镜头（5秒）：黄昏金色逆光洒满校园天台，微风吹动主体1的长发与衣角，她站在铁丝网栏杆旁缓缓回眸望向镜头，眼眸清澈灵动，随后绽放自然微笑并轻抬右手拂过颊边碎发；镜头从右侧中近景平稳缓推至面部特写，背景云层与远处城市轮廓柔和虚化，线条利落干净，赛璐璐光影通透自然。\n声音设计：轻柔的黄昏微风声与远处隐约的放学钟声，配温暖清澈的钢琴与弦乐轻音乐，无人声台词。\n画面干净无字幕、无水印。"
       }
     },
     {
@@ -814,7 +814,7 @@
         {
           "name": "MODEL",
           "links": [
-            331
+            345
           ],
           "label": "MODEL",
           "type": "MODEL",
@@ -879,8 +879,7 @@
         {
           "name": "FLOAT",
           "links": [
-            261,
-            316
+            261
           ],
           "label": "FLOAT",
           "type": "FLOAT",
@@ -912,8 +911,8 @@
         70
       ],
       "pos": [
-        -1556.2666845704853,
-        5832.007026074137
+        -1490,
+        5820
       ],
       "id": 132,
       "properties": {
@@ -1002,7 +1001,7 @@
         170
       ],
       "pos": [
-        -1480,
+        -1490,
         5610
       ],
       "id": 115,
@@ -1023,8 +1022,7 @@
         {
           "name": "IMAGE",
           "links": [
-            278,
-            308
+            278
           ],
           "label": "IMAGE",
           "type": "IMAGE",
@@ -1042,11 +1040,11 @@
         330
       ],
       "pos": [
-        -1041.0702502221711,
-        5590.087656515961
+        -920,
+        5610
       ],
       "widgets_values": [
-        "df24dae377e037202c446a46d0730d69d5f6124ef0e061d11dfa3068a2e3c472.jpg",
+        "s3_anime_ref_hd.jpg",
         "image"
       ],
       "inputs": [
@@ -1079,9 +1077,10 @@
       },
       "order": 12,
       "widgets_values_named": {
-        "image": "df24dae377e037202c446a46d0730d69d5f6124ef0e061d11dfa3068a2e3c472.jpg",
+        "image": "s3_anime_ref_hd.jpg",
         "upload": "image"
-      }
+      },
+      "title": "参考图 1 (<Picture 1>)"
     },
     {
       "mode": 0,
@@ -1299,7 +1298,7 @@
             "name": "prompt"
           },
           "name": "prompt",
-          "link": 315,
+          "link": 344,
           "label": "prompt",
           "type": "STRING",
           "localized_name": "prompt"
@@ -1346,7 +1345,7 @@
         {
           "shape": 7,
           "name": "ref_images.ref_image_3",
-          "link": 299,
+          "link": null,
           "label": "ref_images.ref_image_3",
           "type": "IMAGE",
           "localized_name": "ref_image_3"
@@ -1354,7 +1353,7 @@
         {
           "shape": 7,
           "name": "ref_images.ref_image_4",
-          "link": 300,
+          "link": null,
           "label": "ref_images.ref_image_4",
           "type": "IMAGE",
           "localized_name": "ref_image_4"
@@ -1362,7 +1361,7 @@
         {
           "shape": 7,
           "name": "ref_images.ref_image_5",
-          "link": 301,
+          "link": null,
           "label": "ref_images.ref_image_5",
           "type": "IMAGE",
           "localized_name": "ref_image_5"
@@ -1397,13 +1396,12 @@
       }
     },
     {
-      "mode": 0,
+      "mode": 2,
       "outputs": [
         {
           "name": "IMAGE",
           "links": [
-            296,
-            309
+            296
           ],
           "label": "IMAGE",
           "type": "IMAGE",
@@ -1421,8 +1419,8 @@
         330
       ],
       "pos": [
-        -715.586111033842,
-        5604.894075048827
+        -590,
+        5610
       ],
       "widgets_values": [
         "None",
@@ -1460,16 +1458,16 @@
       "widgets_values_named": {
         "image": "None",
         "upload": "image"
-      }
+      },
+      "title": "参考图 2 (<Picture 2> · 可选 Ctrl+M 启用)"
     },
     {
-      "mode": 0,
+      "mode": 2,
       "outputs": [
         {
           "name": "IMAGE",
           "links": [
-            298,
-            310
+            298
           ],
           "label": "IMAGE",
           "type": "IMAGE",
@@ -1487,8 +1485,8 @@
         330
       ],
       "pos": [
-        -376.2806091308594,
-        5605.78955078125
+        -260,
+        5610
       ],
       "widgets_values": [
         "None",
@@ -1526,1430 +1524,8 @@
       "widgets_values_named": {
         "image": "None",
         "upload": "image"
-      }
-    },
-    {
-      "mode": 0,
-      "outputs": [
-        {
-          "name": "IMAGE",
-          "links": [
-            299,
-            311
-          ],
-          "label": "IMAGE",
-          "type": "IMAGE",
-          "localized_name": "IMAGE"
-        },
-        {
-          "name": "MASK",
-          "label": "MASK",
-          "type": "MASK",
-          "localized_name": "MASK"
-        }
-      ],
-      "size": [
-        290,
-        330
-      ],
-      "pos": [
-        -998.4741821289062,
-        6007.6318359375
-      ],
-      "widgets_values": [
-        "None",
-        "image"
-      ],
-      "inputs": [
-        {
-          "widget": {
-            "name": "image"
-          },
-          "name": "image",
-          "label": "image",
-          "type": "COMBO",
-          "localized_name": "image"
-        },
-        {
-          "widget": {
-            "name": "upload"
-          },
-          "name": "upload",
-          "label": "upload",
-          "type": "IMAGEUPLOAD",
-          "localized_name": "choose file to upload"
-        }
-      ],
-      "flags": {},
-      "id": 153,
-      "type": "LoadImage",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "LoadImage",
-        "guhaiImageValue": "None"
       },
-      "order": 15,
-      "widgets_values_named": {
-        "image": "None",
-        "upload": "image"
-      }
-    },
-    {
-      "mode": 0,
-      "outputs": [
-        {
-          "name": "IMAGE",
-          "links": [
-            300,
-            312
-          ],
-          "label": "IMAGE",
-          "type": "IMAGE",
-          "localized_name": "IMAGE"
-        },
-        {
-          "name": "MASK",
-          "label": "MASK",
-          "type": "MASK",
-          "localized_name": "MASK"
-        }
-      ],
-      "size": [
-        290,
-        330
-      ],
-      "pos": [
-        -626.2808837890625,
-        5990.96484375
-      ],
-      "widgets_values": [
-        "None",
-        "image"
-      ],
-      "inputs": [
-        {
-          "widget": {
-            "name": "image"
-          },
-          "name": "image",
-          "label": "image",
-          "type": "COMBO",
-          "localized_name": "image"
-        },
-        {
-          "widget": {
-            "name": "upload"
-          },
-          "name": "upload",
-          "label": "upload",
-          "type": "IMAGEUPLOAD",
-          "localized_name": "choose file to upload"
-        }
-      ],
-      "flags": {},
-      "id": 154,
-      "type": "LoadImage",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "LoadImage",
-        "guhaiImageValue": "None"
-      },
-      "order": 16,
-      "widgets_values_named": {
-        "image": "None",
-        "upload": "image"
-      }
-    },
-    {
-      "mode": 0,
-      "outputs": [
-        {
-          "name": "IMAGE",
-          "links": [
-            301,
-            313
-          ],
-          "label": "IMAGE",
-          "type": "IMAGE",
-          "localized_name": "IMAGE"
-        },
-        {
-          "name": "MASK",
-          "label": "MASK",
-          "type": "MASK",
-          "localized_name": "MASK"
-        }
-      ],
-      "size": [
-        290,
-        330
-      ],
-      "pos": [
-        -328.2107849121094,
-        5986.84130859375
-      ],
-      "widgets_values": [
-        "None",
-        "image"
-      ],
-      "inputs": [
-        {
-          "widget": {
-            "name": "image"
-          },
-          "name": "image",
-          "label": "image",
-          "type": "COMBO",
-          "localized_name": "image"
-        },
-        {
-          "widget": {
-            "name": "upload"
-          },
-          "name": "upload",
-          "label": "upload",
-          "type": "IMAGEUPLOAD",
-          "localized_name": "choose file to upload"
-        }
-      ],
-      "flags": {},
-      "id": 155,
-      "type": "LoadImage",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "LoadImage",
-        "guhaiImageValue": "None"
-      },
-      "order": 17,
-      "widgets_values_named": {
-        "image": "None",
-        "upload": "image"
-      }
-    },
-    {
-      "mode": 0,
-      "outputs": [
-        {
-          "name": "enhanced_prompt",
-          "links": [
-            307
-          ],
-          "label": "enhanced_prompt",
-          "type": "STRING",
-          "localized_name": "Enhanced prompt"
-        },
-        {
-          "name": "global_prompt",
-          "links": [],
-          "label": "global_prompt",
-          "type": "STRING",
-          "localized_name": "global_prompt"
-        },
-        {
-          "name": "local_prompts",
-          "links": [],
-          "label": "local_prompts",
-          "type": "STRING",
-          "localized_name": "local_prompts"
-        },
-        {
-          "name": "time_ranges",
-          "links": [],
-          "label": "time_ranges",
-          "type": "STRING",
-          "localized_name": "time_ranges"
-        },
-        {
-          "name": "relay_length",
-          "links": [],
-          "label": "relay_length",
-          "type": "INT",
-          "localized_name": "relay_length"
-        },
-        {
-          "name": "relay_report",
-          "links": [],
-          "label": "relay_report",
-          "type": "STRING",
-          "localized_name": "relay_report"
-        }
-      ],
-      "size": [
-        453.6040954589844,
-        1746
-      ],
-      "pos": [
-        -1800.4207955313375,
-        6430.851094797454
-      ],
-      "widgets_values": [
-        "女人在跳舞",
-        "Ref2VA（参考图/视频生音视频）",
-        5,
-        "AUTO（系统自动判断）",
-        "balanced",
-        0,
-        "中文",
-        "官方增强",
-        "现有兼容（保留中英文）",
-        "AUTO（根据意图判断）",
-        "无（不使用 T8 案例）",
-        "本地 GGUF（llama.cpp / Qwen，离线）",
-        "gemini-3.5-flash",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        193072567184941,
-        "randomize",
-        "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf",
-        "AUTO（自动匹配）",
-        32768,
-        4096,
-        "关闭（推荐，速度优先）",
-        "medium",
-        2,
-        "执行后卸载（推荐）",
-        "AUTO（显存不足时释放）",
-        "普通增强 / Normal",
-        0,
-        0,
-        "",
-        "none",
-        "保持原样 / Off",
-        "原有编排 / Original"
-      ],
-      "inputs": [
-        {
-          "shape": 7,
-          "name": "first_frame",
-          "label": "first_frame",
-          "type": "IMAGE",
-          "localized_name": "first_frame"
-        },
-        {
-          "shape": 7,
-          "name": "last_frame",
-          "label": "last_frame",
-          "type": "IMAGE",
-          "localized_name": "last_frame"
-        },
-        {
-          "shape": 7,
-          "name": "reference_images.reference_image_0",
-          "link": 308,
-          "label": "reference_images.reference_image_0",
-          "type": "IMAGE",
-          "localized_name": "reference_image_0"
-        },
-        {
-          "shape": 7,
-          "name": "reference_images.reference_image_1",
-          "link": 309,
-          "label": "reference_images.reference_image_1",
-          "type": "IMAGE",
-          "localized_name": "reference_image_1"
-        },
-        {
-          "shape": 7,
-          "name": "reference_images.reference_image_2",
-          "link": 310,
-          "label": "reference_images.reference_image_2",
-          "type": "IMAGE",
-          "localized_name": "reference_image_2"
-        },
-        {
-          "shape": 7,
-          "name": "reference_videos.reference_video_0",
-          "label": "reference_videos.reference_video_0",
-          "type": "VIDEO",
-          "localized_name": "reference_video_0"
-        },
-        {
-          "shape": 7,
-          "name": "api_key",
-          "label": "api_key",
-          "type": "STRING",
-          "localized_name": "API Key"
-        },
-        {
-          "shape": 7,
-          "name": "performance_director_config",
-          "link": 320,
-          "label": "performance_director_config",
-          "type": "T8_PERFORMANCE_DIRECTOR_CONFIG",
-          "localized_name": "表演导演配置（可选）"
-        },
-        {
-          "shape": 7,
-          "name": "provider_config",
-          "label": "provider_config",
-          "type": "T8_LLM_PROVIDER_CONFIG",
-          "localized_name": "共享 LLM 渠道配置（可选）"
-        },
-        {
-          "shape": 7,
-          "name": "character_performance_bible",
-          "label": "character_performance_bible",
-          "type": "T8_CHARACTER_PERFORMANCE_BIBLE",
-          "localized_name": "角色表演圣经（可选）"
-        },
-        {
-          "shape": 7,
-          "name": "combat_camera_config",
-          "label": "combat_camera_config",
-          "type": "T8_COMBAT_CAMERA_CONFIG",
-          "localized_name": "战斗运镜配置（可选） / Combat camera"
-        },
-        {
-          "shape": 7,
-          "name": "speech_reference",
-          "label": "speech_reference",
-          "type": "T8_SPEECH_REFERENCE",
-          "localized_name": "语音／字幕参考（可选） / Speech reference"
-        },
-        {
-          "shape": 7,
-          "name": "storyboard_director_config",
-          "label": "storyboard_director_config",
-          "type": "T8_STORYBOARD_DIRECTOR_CONFIG",
-          "localized_name": "分镜强化（可选·实验） / Storyboard director"
-        },
-        {
-          "shape": 7,
-          "name": "visual_marker_config",
-          "label": "visual_marker_config",
-          "type": "T8_H3_VISUAL_MARKER_CONFIG",
-          "localized_name": "空间标记增强（可选·实验） / Visual marker"
-        },
-        {
-          "shape": 7,
-          "name": "color_style_config",
-          "label": "color_style_config",
-          "type": "T8_COLOR_STYLE_CONFIG",
-          "localized_name": "色彩风格（可选） / Color style"
-        },
-        {
-          "shape": 7,
-          "name": "creator_style_config",
-          "label": "creator_style_config",
-          "type": "T8_CREATOR_STYLE_CONFIG",
-          "localized_name": "导演风格（可选） / Creator style"
-        },
-        {
-          "widget": {
-            "name": "prompt"
-          },
-          "name": "prompt",
-          "link": 314,
-          "label": "prompt",
-          "type": "STRING",
-          "localized_name": "Video idea / prompt (required)"
-        },
-        {
-          "widget": {
-            "name": "task_type"
-          },
-          "name": "task_type",
-          "label": "task_type",
-          "type": "COMBO",
-          "localized_name": "Generation type"
-        },
-        {
-          "widget": {
-            "name": "duration_seconds"
-          },
-          "name": "duration_seconds",
-          "link": 317,
-          "label": "duration_seconds",
-          "type": "INT",
-          "localized_name": "Target duration (seconds)"
-        },
-        {
-          "widget": {
-            "name": "shot_count"
-          },
-          "name": "shot_count",
-          "label": "shot_count",
-          "type": "COMBO",
-          "localized_name": "Shot count"
-        },
-        {
-          "widget": {
-            "name": "rewrite_mode"
-          },
-          "name": "rewrite_mode",
-          "label": "rewrite_mode",
-          "type": "COMBO",
-          "localized_name": "Rewrite mode"
-        },
-        {
-          "widget": {
-            "name": "description_word_target"
-          },
-          "name": "description_word_target",
-          "label": "description_word_target",
-          "type": "INT",
-          "localized_name": "目标长度（0=自动）"
-        },
-        {
-          "widget": {
-            "name": "output_language"
-          },
-          "name": "output_language",
-          "label": "output_language",
-          "type": "COMBO",
-          "localized_name": "Output language"
-        },
-        {
-          "widget": {
-            "name": "prompt_mode"
-          },
-          "name": "prompt_mode",
-          "label": "prompt_mode",
-          "type": "COMBO",
-          "localized_name": "提示词模式"
-        },
-        {
-          "widget": {
-            "name": "official_skill_profile"
-          },
-          "name": "official_skill_profile",
-          "label": "official_skill_profile",
-          "type": "COMBO",
-          "localized_name": "官方 Skill 协议"
-        },
-        {
-          "widget": {
-            "name": "creative_preset"
-          },
-          "name": "creative_preset",
-          "label": "creative_preset",
-          "type": "COMBO",
-          "localized_name": "Official MiniMax creative preset"
-        },
-        {
-          "widget": {
-            "name": "case_template"
-          },
-          "name": "case_template",
-          "label": "case_template",
-          "type": "COMBO",
-          "localized_name": "Unofficial template (case / community Skill)"
-        },
-        {
-          "widget": {
-            "name": "api_mode"
-          },
-          "name": "api_mode",
-          "label": "api_mode",
-          "type": "COMBO",
-          "localized_name": "API mode"
-        },
-        {
-          "widget": {
-            "name": "ai_workshop_model"
-          },
-          "name": "ai_workshop_model",
-          "label": "ai_workshop_model",
-          "type": "COMBO",
-          "localized_name": "AI工坊模型"
-        },
-        {
-          "widget": {
-            "name": "reference_context"
-          },
-          "shape": 7,
-          "name": "reference_context",
-          "label": "reference_context",
-          "type": "STRING",
-          "localized_name": "参考素材补充（可选）"
-        },
-        {
-          "widget": {
-            "name": "constraints"
-          },
-          "shape": 7,
-          "name": "constraints",
-          "label": "constraints",
-          "type": "STRING",
-          "localized_name": "硬性要求（可选）"
-        },
-        {
-          "widget": {
-            "name": "reference_template"
-          },
-          "shape": 7,
-          "name": "reference_template",
-          "label": "reference_template",
-          "type": "STRING",
-          "localized_name": "参考模板（参考模式必填）"
-        },
-        {
-          "widget": {
-            "name": "custom_model"
-          },
-          "shape": 7,
-          "name": "custom_model",
-          "label": "custom_model",
-          "type": "STRING",
-          "localized_name": "自定义模型 ID"
-        },
-        {
-          "widget": {
-            "name": "openai_base_url"
-          },
-          "shape": 7,
-          "name": "openai_base_url",
-          "label": "openai_base_url",
-          "type": "STRING",
-          "localized_name": "OpenAI兼容 Base URL"
-        },
-        {
-          "widget": {
-            "name": "openai_video_urls"
-          },
-          "shape": 7,
-          "name": "openai_video_urls",
-          "label": "openai_video_urls",
-          "type": "STRING",
-          "localized_name": "OpenAI 视频素材 URL（可选）"
-        },
-        {
-          "widget": {
-            "name": "seed"
-          },
-          "shape": 7,
-          "name": "seed",
-          "label": "seed",
-          "type": "INT",
-          "localized_name": "随机种子"
-        },
-        {
-          "widget": {
-            "name": "local_model"
-          },
-          "shape": 7,
-          "name": "local_model",
-          "label": "local_model",
-          "type": "COMBO",
-          "localized_name": "本地 GGUF 主模型"
-        },
-        {
-          "widget": {
-            "name": "local_mmproj"
-          },
-          "shape": 7,
-          "name": "local_mmproj",
-          "label": "local_mmproj",
-          "type": "COMBO",
-          "localized_name": "本地视觉投影器"
-        },
-        {
-          "widget": {
-            "name": "local_context_size"
-          },
-          "shape": 7,
-          "name": "local_context_size",
-          "label": "local_context_size",
-          "type": "INT",
-          "localized_name": "本地上下文 Token"
-        },
-        {
-          "widget": {
-            "name": "local_max_tokens"
-          },
-          "shape": 7,
-          "name": "local_max_tokens",
-          "label": "local_max_tokens",
-          "type": "INT",
-          "localized_name": "本地单次生成 Token（含思考）"
-        },
-        {
-          "widget": {
-            "name": "local_think_mode"
-          },
-          "shape": 7,
-          "name": "local_think_mode",
-          "label": "local_think_mode",
-          "type": "COMBO",
-          "localized_name": "本地思考模式"
-        },
-        {
-          "widget": {
-            "name": "local_reasoning_effort"
-          },
-          "shape": 7,
-          "name": "local_reasoning_effort",
-          "label": "local_reasoning_effort",
-          "type": "COMBO",
-          "localized_name": "本地推理强度"
-        },
-        {
-          "widget": {
-            "name": "local_video_sample_fps"
-          },
-          "shape": 7,
-          "name": "local_video_sample_fps",
-          "label": "local_video_sample_fps",
-          "type": "FLOAT",
-          "localized_name": "本地视频采样率（帧/秒）"
-        },
-        {
-          "widget": {
-            "name": "local_unload_policy"
-          },
-          "shape": 7,
-          "name": "local_unload_policy",
-          "label": "local_unload_policy",
-          "type": "COMBO",
-          "localized_name": "本地模型卸载策略"
-        },
-        {
-          "widget": {
-            "name": "local_comfy_memory_policy"
-          },
-          "shape": 7,
-          "name": "local_comfy_memory_policy",
-          "label": "local_comfy_memory_policy",
-          "type": "COMBO",
-          "localized_name": "本地加载前显存策略"
-        },
-        {
-          "widget": {
-            "name": "recovery_slot"
-          },
-          "shape": 7,
-          "name": "recovery_slot",
-          "label": "recovery_slot",
-          "type": "STRING",
-          "localized_name": "恢复槽（内部）"
-        },
-        {
-          "widget": {
-            "name": "recovery_action"
-          },
-          "shape": 7,
-          "name": "recovery_action",
-          "label": "recovery_action",
-          "type": "STRING",
-          "localized_name": "恢复动作（内部）"
-        },
-        {
-          "widget": {
-            "name": "relay_mode"
-          },
-          "shape": 7,
-          "name": "relay_mode",
-          "label": "relay_mode",
-          "type": "COMBO",
-          "localized_name": "输出模式 / Output mode"
-        },
-        {
-          "widget": {
-            "name": "relay_event_count"
-          },
-          "shape": 7,
-          "name": "relay_event_count",
-          "label": "relay_event_count",
-          "type": "INT",
-          "localized_name": "Relay 事件数（0=自动；非镜头数）"
-        },
-        {
-          "widget": {
-            "name": "relay_duration_seconds"
-          },
-          "shape": 7,
-          "name": "relay_duration_seconds",
-          "label": "relay_duration_seconds",
-          "type": "FLOAT",
-          "localized_name": "Relay 精确秒数（0=沿用目标时长）"
-        },
-        {
-          "widget": {
-            "name": "relay_time_ranges"
-          },
-          "shape": 7,
-          "name": "relay_time_ranges",
-          "label": "relay_time_ranges",
-          "type": "STRING",
-          "localized_name": "Relay 指定时间（选填）"
-        },
-        {
-          "widget": {
-            "name": "director_skill"
-          },
-          "shape": 7,
-          "name": "director_skill",
-          "label": "director_skill",
-          "type": "COMBO",
-          "localized_name": "定向创作 Skill（T8，非官方） / Directional Skill"
-        },
-        {
-          "widget": {
-            "name": "quality_mode"
-          },
-          "shape": 7,
-          "name": "quality_mode",
-          "label": "quality_mode",
-          "type": "COMBO",
-          "localized_name": "输出质量流程 / Quality"
-        },
-        {
-          "widget": {
-            "name": "creation_mode"
-          },
-          "shape": 7,
-          "name": "creation_mode",
-          "label": "creation_mode",
-          "type": "COMBO",
-          "localized_name": "动作编排 / Creation"
-        },
-        {
-          "shape": 7,
-          "name": "reference_images.reference_image_3",
-          "link": 311,
-          "label": "reference_images.reference_image_3",
-          "type": "IMAGE",
-          "localized_name": "reference_image_3"
-        },
-        {
-          "shape": 7,
-          "name": "reference_images.reference_image_4",
-          "link": 312,
-          "label": "reference_images.reference_image_4",
-          "type": "IMAGE",
-          "localized_name": "reference_image_4"
-        },
-        {
-          "shape": 7,
-          "name": "reference_images.reference_image_5",
-          "link": 313,
-          "label": "reference_images.reference_image_5",
-          "type": "IMAGE",
-          "localized_name": "reference_image_5"
-        },
-        {
-          "shape": 7,
-          "name": "reference_images.reference_image_6",
-          "label": "reference_images.reference_image_6",
-          "type": "IMAGE",
-          "localized_name": "reference_image_6"
-        },
-        {
-          "shape": 7,
-          "name": "reference_videos.reference_video_1",
-          "label": "reference_videos.reference_video_1",
-          "type": "VIDEO",
-          "localized_name": "reference_video_1"
-        }
-      ],
-      "flags": {},
-      "id": 159,
-      "type": "MiniMaxH3PromptEnhancerT8",
-      "properties": {
-        "t8_openai_provider_state": {
-          "base_url": "",
-          "model_id": ""
-        },
-        "widget_ue_connectable": {},
-        "Node name for S&R": "MiniMaxH3PromptEnhancerT8",
-        "t8_completion_recovery_slot": "t8-24217e25-9056-42a9-a25e-a692bb3b1adc"
-      },
-      "order": 26,
-      "widgets_values_named": {
-        "official_skill_profile": "现有兼容（保留中英文）",
-        "local_mmproj": "AUTO（自动匹配）",
-        "reference_context": "",
-        "seed": 193072567184941,
-        "local_comfy_memory_policy": "AUTO（显存不足时释放）",
-        "relay_mode": "普通增强 / Normal",
-        "shot_count": "AUTO（系统自动判断）",
-        "output_language": "中文",
-        "constraints": "",
-        "api_mode": "本地 GGUF（llama.cpp / Qwen，离线）",
-        "control_after_generate": "randomize",
-        "reference_template": "",
-        "local_video_sample_fps": 2,
-        "description_word_target": 0,
-        "ai_workshop_model": "gemini-3.5-flash",
-        "local_model": "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q8_0.gguf",
-        "quality_mode": "保持原样 / Off",
-        "local_unload_policy": "执行后卸载（推荐）",
-        "openai_video_urls": "",
-        "rewrite_mode": "balanced",
-        "duration_seconds": 5,
-        "local_context_size": 32768,
-        "local_reasoning_effort": "medium",
-        "creative_preset": "AUTO（根据意图判断）",
-        "custom_model": "",
-        "openai_base_url": "",
-        "creation_mode": "原有编排 / Original",
-        "local_think_mode": "关闭（推荐，速度优先）",
-        "relay_event_count": 0,
-        "relay_duration_seconds": 0,
-        "api_key": "",
-        "director_skill": "none",
-        "prompt_mode": "官方增强",
-        "case_template": "无（不使用 T8 案例）",
-        "relay_time_ranges": "",
-        "task_type": "Ref2VA（参考图/视频生音视频）",
-        "prompt": "女人在跳舞",
-        "local_max_tokens": 4096
-      }
-    },
-    {
-      "mode": 0,
-      "outputs": [
-        {
-          "name": "output",
-          "links": [
-            315
-          ],
-          "label": "output",
-          "type": "*",
-          "localized_name": "output"
-        }
-      ],
-      "size": [
-        437.3887634277344,
-        630.2244873046875
-      ],
-      "pos": [
-        -1201.5585519688377,
-        6467.742021411649
-      ],
-      "widgets_values": [
-        "subject_definitions:\n<Subject 1> 是来自 <Picture 1> 的年轻女性，拥有乌黑长直发、白皙皮肤、精致五官，身穿黑色细肩带吊带上衣。\n<Picture 1> 是 <Subject 1> 的面部特征、发型、肤色及上半身服装的视觉参考源。\n<Video 1> 是参考视频素材，提供超动感快节奏剪辑风格、极低角度、荷兰角、疯狂手持运镜、甩镜、径向模糊与过曝闪白转场等视觉语言与节奏结构。\n\nsummary:\n[reference generation + video editing] 目标视频是一段 5 秒竖屏 MV，主体为 <Subject 1>。视频在现代都市公交站台场景中，以极低角度、荷兰角与疯狂手持运镜配合甩镜、径向模糊与过曝闪白转场，呈现超动感快节奏剪辑风格。\n\nretention_analysis:\n<Subject 1> (出现在 [Shot 1], [Shot 2], [Shot 3], [Shot 4], [Shot 5]): fully_preserved - 五官、发型、肤色、黑色细肩带吊带上衣、整体气质完全保留。\n<Picture 1> ([Shot 1] 第一帧): fully_preserved - 面部特征、发型、肤色及上半身服装作为视觉锚点完全保留。\n<Video 1> (剪辑风格与节奏结构): weak_reference - 超动感快节奏剪辑风格、极低角度、荷兰角、疯狂手持运镜、甩镜、径向模糊与过曝闪白转场等视觉语言与节奏结构被弱参考并应用于整体风格。\n\ndetailed_description:\n目标视频采用超动感快节奏 MV 风格，明亮通透的城市自然光，冷调都市灰蓝基底点缀暖色高光与车流彩色光带，浅景深、高对比，全程无字幕与水印。\n[Shot 1] 00:00.000，径向爆炸式开场，瞬间对焦到坐在长椅上的 <Subject 1>，极低角度、画面大幅右倾的荷兰角；随即甩镜模糊，切至鱼眼极低角度特写，她的脚尖轻点路面，镜头快速推进。\n[Shot 2] 00:01.000，向上甩镜切至面部特写，机位倾斜 45 度，<Subject 1> 优雅甩发，目光看向别处，表情酷而疏离；段末纯白过曝闪光扫过全屏。\n[Shot 3] 00:02.000，手持镜头疯狂环绕，<Subject 1> 单手托腮、神情无聊，背景车流拖成光带；急推变焦（crash zoom）猛推向她的双眼，她突然眨眼，绽放明亮可爱的笑容。\n[Shot 4] 00:03.000，快速下摇，特写她的手指在膝盖上敲出节奏；强烈运动模糊横摇，切至侧面中景。\n[Shot 5] 00:04.000，极低角度仰拍，<Subject 1> 低头看向镜头，长发俏皮垂落；快速拉远展现整个站台，她起身、一手轻扶站牌，摆出自信酷感的姿势。\n\noverall_soundscape:\n整体声景包含压低的现代都市环境音：远处车流、风声与隐约警笛声，音量切碎并随剪辑节奏起伏；配合甩镜、急推变焦、径向模糊转场的呼啸音效，以及脚尖点地的轻响，音效与转场精准同步。\n\nnon_diegetic_music:\n背景音乐为超高速激进的电子碎拍曲目，厚重失真的贝斯线与强劲鼓点、军鼓击打驱动全片剪辑节奏，与甩镜、急推变焦、径向模糊转场完美卡点。"
-      ],
-      "inputs": [
-        {
-          "shape": 7,
-          "name": "anything",
-          "link": 307,
-          "label": "anything",
-          "type": "*",
-          "localized_name": "anything"
-        }
-      ],
-      "flags": {},
-      "id": 160,
-      "type": "easy showAnything",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "easy showAnything"
-      },
-      "order": 28,
-      "widgets_values_named": {
-        "text": "subject_definitions:\n<Subject 1> 是来自 <Picture 1> 的年轻女性，拥有乌黑长直发、白皙皮肤、精致五官，身穿黑色细肩带吊带上衣。\n<Picture 1> 是 <Subject 1> 的面部特征、发型、肤色及上半身服装的视觉参考源。\n<Video 1> 是参考视频素材，提供超动感快节奏剪辑风格、极低角度、荷兰角、疯狂手持运镜、甩镜、径向模糊与过曝闪白转场等视觉语言与节奏结构。\n\nsummary:\n[reference generation + video editing] 目标视频是一段 5 秒竖屏 MV，主体为 <Subject 1>。视频在现代都市公交站台场景中，以极低角度、荷兰角与疯狂手持运镜配合甩镜、径向模糊与过曝闪白转场，呈现超动感快节奏剪辑风格。\n\nretention_analysis:\n<Subject 1> (出现在 [Shot 1], [Shot 2], [Shot 3], [Shot 4], [Shot 5]): fully_preserved - 五官、发型、肤色、黑色细肩带吊带上衣、整体气质完全保留。\n<Picture 1> ([Shot 1] 第一帧): fully_preserved - 面部特征、发型、肤色及上半身服装作为视觉锚点完全保留。\n<Video 1> (剪辑风格与节奏结构): weak_reference - 超动感快节奏剪辑风格、极低角度、荷兰角、疯狂手持运镜、甩镜、径向模糊与过曝闪白转场等视觉语言与节奏结构被弱参考并应用于整体风格。\n\ndetailed_description:\n目标视频采用超动感快节奏 MV 风格，明亮通透的城市自然光，冷调都市灰蓝基底点缀暖色高光与车流彩色光带，浅景深、高对比，全程无字幕与水印。\n[Shot 1] 00:00.000，径向爆炸式开场，瞬间对焦到坐在长椅上的 <Subject 1>，极低角度、画面大幅右倾的荷兰角；随即甩镜模糊，切至鱼眼极低角度特写，她的脚尖轻点路面，镜头快速推进。\n[Shot 2] 00:01.000，向上甩镜切至面部特写，机位倾斜 45 度，<Subject 1> 优雅甩发，目光看向别处，表情酷而疏离；段末纯白过曝闪光扫过全屏。\n[Shot 3] 00:02.000，手持镜头疯狂环绕，<Subject 1> 单手托腮、神情无聊，背景车流拖成光带；急推变焦（crash zoom）猛推向她的双眼，她突然眨眼，绽放明亮可爱的笑容。\n[Shot 4] 00:03.000，快速下摇，特写她的手指在膝盖上敲出节奏；强烈运动模糊横摇，切至侧面中景。\n[Shot 5] 00:04.000，极低角度仰拍，<Subject 1> 低头看向镜头，长发俏皮垂落；快速拉远展现整个站台，她起身、一手轻扶站牌，摆出自信酷感的姿势。\n\noverall_soundscape:\n整体声景包含压低的现代都市环境音：远处车流、风声与隐约警笛声，音量切碎并随剪辑节奏起伏；配合甩镜、急推变焦、径向模糊转场的呼啸音效，以及脚尖点地的轻响，音效与转场精准同步。\n\nnon_diegetic_music:\n背景音乐为超高速激进的电子碎拍曲目，厚重失真的贝斯线与强劲鼓点、军鼓击打驱动全片剪辑节奏，与甩镜、急推变焦、径向模糊转场完美卡点。"
-      }
-    },
-    {
-      "mode": 0,
-      "outputs": [
-        {
-          "name": "int",
-          "links": [
-            317
-          ],
-          "label": "int",
-          "type": "INT",
-          "localized_name": "int"
-        }
-      ],
-      "size": [
-        270,
-        58
-      ],
-      "pos": [
-        -1521.6669222214675,
-        6195.382368071689
-      ],
-      "widgets_values": [
-        "round"
-      ],
-      "inputs": [
-        {
-          "name": "float",
-          "link": 316,
-          "label": "float",
-          "type": "FLOAT",
-          "localized_name": "float"
-        },
-        {
-          "widget": {
-            "name": "function"
-          },
-          "name": "function",
-          "label": "function",
-          "type": "COMBO",
-          "localized_name": "function"
-        }
-      ],
-      "flags": {},
-      "id": 161,
-      "type": "> Float to Int",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "> Float to Int"
-      },
-      "order": 24,
-      "widgets_values_named": {
-        "function": "round"
-      }
-    },
-    {
-      "mode": 0,
-      "outputs": [
-        {
-          "name": "performance_director_config",
-          "links": [
-            320
-          ],
-          "label": "performance_director_config",
-          "type": "T8_PERFORMANCE_DIRECTOR_CONFIG",
-          "localized_name": "performance_director_config"
-        }
-      ],
-      "size": [
-        395.991796875,
-        58
-      ],
-      "pos": [
-        -2314.5508151763074,
-        6755.715636537438
-      ],
-      "widgets_values": [
-        "极致（深度表演重构）"
-      ],
-      "inputs": [
-        {
-          "widget": {
-            "name": "mode"
-          },
-          "name": "mode",
-          "label": "mode",
-          "type": "COMBO",
-          "localized_name": "表演导演模式"
-        }
-      ],
-      "flags": {},
-      "id": 164,
-      "type": "T8PerformanceDirectorConfig",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "T8PerformanceDirectorConfig"
-      },
-      "order": 19,
-      "widgets_values_named": {
-        "mode": "极致（深度表演重构）"
-      }
-    },
-    {
-      "mode": 4,
-      "outputs": [
-        {
-          "name": "MODEL",
-          "links": [
-            328
-          ],
-          "label": "MODEL",
-          "type": "MODEL",
-          "localized_name": "MODEL"
-        }
-      ],
-      "size": [
-        270,
-        82
-      ],
-      "pos": [
-        390.9133169545845,
-        4648.47953290179
-      ],
-      "widgets_values": [
-        "pika_h3_flex_fl2va_v1_bf16_r.safetensors",
-        0.5
-      ],
-      "inputs": [
-        {
-          "name": "model",
-          "link": 331,
-          "label": "model",
-          "type": "MODEL",
-          "localized_name": "model"
-        },
-        {
-          "widget": {
-            "name": "lora_name"
-          },
-          "name": "lora_name",
-          "label": "lora_name",
-          "type": "COMBO",
-          "localized_name": "lora_name"
-        },
-        {
-          "widget": {
-            "name": "strength_model"
-          },
-          "name": "strength_model",
-          "label": "strength_model",
-          "type": "FLOAT",
-          "localized_name": "strength_model"
-        }
-      ],
-      "flags": {},
-      "id": 165,
-      "type": "LoraLoaderModelOnly",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "LoraLoaderModelOnly"
-      },
-      "order": 31,
-      "widgets_values_named": {
-        "lora_name": "pika_h3_flex_fl2va_v1_bf16_r.safetensors",
-        "strength_model": 0.5
-      }
-    },
-    {
-      "mode": 4,
-      "outputs": [
-        {
-          "name": "MODEL",
-          "links": [
-            324
-          ],
-          "label": "MODEL",
-          "type": "MODEL",
-          "localized_name": "MODEL"
-        }
-      ],
-      "size": [
-        270,
-        82
-      ],
-      "pos": [
-        1350.1096432677048,
-        4627.173512733458
-      ],
-      "widgets_values": [
-        "Motion_Repair_V2.safetensors",
-        0.9
-      ],
-      "inputs": [
-        {
-          "name": "model",
-          "link": 321,
-          "label": "model",
-          "type": "MODEL",
-          "localized_name": "model"
-        },
-        {
-          "widget": {
-            "name": "lora_name"
-          },
-          "name": "lora_name",
-          "label": "lora_name",
-          "type": "COMBO",
-          "localized_name": "lora_name"
-        },
-        {
-          "widget": {
-            "name": "strength_model"
-          },
-          "name": "strength_model",
-          "label": "strength_model",
-          "type": "FLOAT",
-          "localized_name": "strength_model"
-        }
-      ],
-      "flags": {},
-      "id": 166,
-      "type": "LoraLoaderModelOnly",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "LoraLoaderModelOnly"
-      },
-      "order": 33,
-      "widgets_values_named": {
-        "lora_name": "Motion_Repair_V2.safetensors",
-        "strength_model": 0.9
-      }
-    },
-    {
-      "mode": 4,
-      "outputs": [
-        {
-          "name": "MODEL",
-          "links": [
-            332
-          ],
-          "label": "MODEL",
-          "type": "MODEL",
-          "localized_name": "MODEL"
-        }
-      ],
-      "size": [
-        270,
-        82
-      ],
-      "pos": [
-        2132.8166854512433,
-        4696.526035617106
-      ],
-      "widgets_values": [
-        "H3-Licon-VBVR-I2V-V2.safetensors",
-        0.8
-      ],
-      "inputs": [
-        {
-          "name": "model",
-          "link": 330,
-          "label": "model",
-          "type": "MODEL",
-          "localized_name": "model"
-        },
-        {
-          "widget": {
-            "name": "lora_name"
-          },
-          "name": "lora_name",
-          "label": "lora_name",
-          "type": "COMBO",
-          "localized_name": "lora_name"
-        },
-        {
-          "widget": {
-            "name": "strength_model"
-          },
-          "name": "strength_model",
-          "label": "strength_model",
-          "type": "FLOAT",
-          "localized_name": "strength_model"
-        }
-      ],
-      "flags": {},
-      "id": 167,
-      "type": "LoraLoaderModelOnly",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "LoraLoaderModelOnly"
-      },
-      "order": 35,
-      "widgets_values_named": {
-        "lora_name": "H3-Licon-VBVR-I2V-V2.safetensors",
-        "strength_model": 0.8
-      }
-    },
-    {
-      "mode": 4,
-      "outputs": [
-        {
-          "name": "MODEL",
-          "links": [
-            330
-          ],
-          "label": "MODEL",
-          "type": "MODEL",
-          "localized_name": "MODEL"
-        }
-      ],
-      "size": [
-        270,
-        82
-      ],
-      "pos": [
-        1716.732739424729,
-        4702.476048478363
-      ],
-      "widgets_values": [
-        "H3_speed_slider_1.1.safetensors",
-        1
-      ],
-      "inputs": [
-        {
-          "name": "model",
-          "link": 324,
-          "label": "model",
-          "type": "MODEL",
-          "localized_name": "model"
-        },
-        {
-          "widget": {
-            "name": "lora_name"
-          },
-          "name": "lora_name",
-          "label": "lora_name",
-          "type": "COMBO",
-          "localized_name": "lora_name"
-        },
-        {
-          "widget": {
-            "name": "strength_model"
-          },
-          "name": "strength_model",
-          "link": 329,
-          "label": "strength_model",
-          "type": "FLOAT",
-          "localized_name": "strength_model"
-        }
-      ],
-      "flags": {},
-      "id": 169,
-      "type": "LoraLoaderModelOnly",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "LoraLoaderModelOnly"
-      },
-      "order": 34,
-      "widgets_values_named": {
-        "lora_name": "H3_speed_slider_1.1.safetensors",
-        "strength_model": 1
-      }
-    },
-    {
-      "mode": 4,
-      "outputs": [
-        {
-          "name": "MODEL",
-          "links": [
-            321
-          ],
-          "label": "MODEL",
-          "type": "MODEL",
-          "localized_name": "MODEL"
-        }
-      ],
-      "size": [
-        394.1170349121094,
-        82
-      ],
-      "pos": [
-        846.6916446005272,
-        4638.803578039199
-      ],
-      "widgets_values": [
-        "H3-曝光滑块MMH3-ExposureSlider-V1.safetensors",
-        0.8
-      ],
-      "inputs": [
-        {
-          "name": "model",
-          "link": 328,
-          "label": "model",
-          "type": "MODEL",
-          "localized_name": "model"
-        },
-        {
-          "widget": {
-            "name": "lora_name"
-          },
-          "name": "lora_name",
-          "label": "lora_name",
-          "type": "COMBO",
-          "localized_name": "lora_name"
-        },
-        {
-          "widget": {
-            "name": "strength_model"
-          },
-          "name": "strength_model",
-          "label": "strength_model",
-          "type": "FLOAT",
-          "localized_name": "strength_model"
-        }
-      ],
-      "flags": {
-        "disabled": false
-      },
-      "id": 170,
-      "type": "LoraLoaderModelOnly",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "LoraLoaderModelOnly"
-      },
-      "order": 32,
-      "widgets_values_named": {
-        "lora_name": "H3-曝光滑块MMH3-ExposureSlider-V1.safetensors",
-        "strength_model": 0.8
-      }
-    },
-    {
-      "mode": 0,
-      "outputs": [
-        {
-          "name": "FLOAT",
-          "links": [
-            329
-          ],
-          "label": "FLOAT",
-          "type": "FLOAT",
-          "localized_name": "FLOAT"
-        }
-      ],
-      "size": [
-        270,
-        58
-      ],
-      "pos": [
-        -1167.9728880063963,
-        4715.021902542782
-      ],
-      "widgets_values": [
-        1
-      ],
-      "inputs": [
-        {
-          "widget": {
-            "name": "value"
-          },
-          "name": "value",
-          "label": "value",
-          "type": "FLOAT",
-          "localized_name": "value"
-        }
-      ],
-      "flags": {},
-      "id": 173,
-      "type": "PrimitiveFloat",
-      "properties": {
-        "widget_ue_connectable": {},
-        "Node name for S&R": "PrimitiveFloat"
-      },
-      "order": 20,
-      "widgets_values_named": {
-        "value": 1
-      }
-    },
-    {
-      "outputs": [],
-      "color": "#432",
-      "widgets_values": [
-        "动态系数"
-      ],
-      "inputs": [],
-      "flags": {},
-      "type": "Note",
-      "mode": 0,
-      "bgcolor": "#653",
-      "size": [
-        210,
-        88
-      ],
-      "pos": [
-        -1378.9566900084415,
-        4717.704001015567
-      ],
-      "id": 174,
-      "properties": {
-        "widget_ue_connectable": {}
-      },
-      "order": 21,
-      "widgets_values_named": {
-        "text": "动态系数"
-      }
+      "title": "参考图 3 (<Picture 3> · 可选 Ctrl+M 启用)"
     },
     {
       "id": 200,
@@ -2957,7 +1533,7 @@
       "title": "Sigma Shift (12 video / 3 audio)",
       "pos": [
         -790,
-        4560
+        4660
       ],
       "size": [
         320,
@@ -2970,7 +1546,7 @@
         {
           "name": "model",
           "type": "MODEL",
-          "link": 332,
+          "link": 345,
           "label": "model"
         },
         {
@@ -3015,14 +1591,14 @@
     {
       "id": 201,
       "type": "MiniMaxH3ChunkedSageAttentionPatch",
-      "title": "SeamKit ChunkedSage (8GB 1080p 单采极限加速)",
+      "title": "SeamKit ChunkedSage (8GB 1080p 单采加速)",
       "pos": [
         -360,
-        4240
+        4040
       ],
       "size": [
         420,
-        560
+        760
       ],
       "flags": {},
       "order": 20,
@@ -3293,7 +1869,7 @@
         "exact_kv_and_rows",
         12288,
         "0-1,48-49@0.76",
-        0.992,
+        0.99,
         0.55,
         1.0,
         1.0,
@@ -3324,7 +1900,7 @@
         "sol_sink_mode": "exact_kv_and_rows",
         "sol_min_tokens": 12288,
         "sol_dense_blocks": "0-1,48-49@0.76",
-        "sol_max_sigma": 0.992,
+        "sol_max_sigma": 0.99,
         "sol_min_sigma": 0.55,
         "rope_hf_scale": 1.0,
         "attn_temp_scale": 1.0,
@@ -3349,18 +1925,18 @@
     {
       "id": 202,
       "type": "MiniMaxH3SafeCorrectorLoader",
-      "title": "H3 Safe Corrector 加载 (8GB 流式)",
+      "title": "H3 Safe Corrector 加载 (可选 · 默认 Bypass 关，Ctrl+B 启用)",
       "pos": [
         -1490,
-        4690
+        4660
       ],
       "size": [
-        380,
+        420,
         100
       ],
       "flags": {},
       "order": 15,
-      "mode": 0,
+      "mode": 4,
       "inputs": [
         {
           "name": "corrector",
@@ -3412,18 +1988,18 @@
     {
       "id": 203,
       "type": "MiniMaxH3SafeCorrectorApply",
-      "title": "H3 Safe Corrector 应用 (8GB 流式 + Sage2++ 3.37x)",
+      "title": "H3 Safe Corrector 应用 (可选 earlyCorr · 默认 Bypass，Ctrl+B 启用)",
       "pos": [
         120,
-        4520
+        4480
       ],
       "size": [
-        380,
+        400,
         310
       ],
       "flags": {},
       "order": 37,
-      "mode": 0,
+      "mode": 4,
       "inputs": [
         {
           "name": "model",
@@ -3545,7 +2121,7 @@
         "Node name for S&R": "MiniMaxH3SafeCorrectorApply"
       },
       "widgets_values": [
-        0.0,
+        1.0,
         0.5,
         0.001,
         0,
@@ -3557,7 +2133,7 @@
         4096
       ],
       "widgets_values_named": {
-        "strength": 0.0,
+        "strength": 1.0,
         "budget_fraction": 0.5,
         "velocity_floor": 0.001,
         "start_step": 0,
@@ -3675,33 +2251,6 @@
       },
       "color": "#1e3a5f",
       "bgcolor": "#0f243d"
-    },
-    {
-      "id": 205,
-      "type": "MarkdownNote",
-      "title": "★ 8GB 原生 1080p 单采加速说明",
-      "pos": [
-        -2500,
-        4200
-      ],
-      "size": [
-        560,
-        560
-      ],
-      "flags": {},
-      "order": 0,
-      "mode": 0,
-      "inputs": [],
-      "outputs": [],
-      "properties": {},
-      "widgets_values": [
-        "# Sulphur-3 多参单采 · 原生 1080p 8GB 极限加速版\n\n基于 T8 `单采加速版V3` 改造，专治 **RTX 4060 8GB + 32GB RAM** 原生 `1920×1088` 爆显存与龟速：\n\n## 核心 5 重加速（零动作 LoRA 防崩坏）\n1. **底模**：`Sulphur-3_Ref2VA-hybrid_mid_int8_convrot_keepB0-1-49.safetensors`（已修 `ChunkedSage` 混精度探测，中间 47 层全开 Track A2 流式 + SM89 L2 `tc=2048` + E5a 融合 SwiGLU）。\n2. **Morton 安全 Chebyshev 谱缓存 (`step_cache_mode = spectrum`)**：在 15 步中段自动跳过 4~6 个完整 50 层步（仅跑 Block 0），CPU 缓冲 **0 显存占用**，白省 `~35-40%` DiT 耗时（如需严格逐帧对照可改 `off`）。\n3. **单采分步稀疏 (`sol_step_profile = singlepass_15_fast`)**：高噪锁构图 → 中段 `u_shape_fast + aug=0` 全力提速 → 末步回 `uniform + 48-49 稠密` 锁锐度。\n4. **8GB 流式 `SafeCorrector`**：权重按 `bf16_linear_stream` 驻留 CPU（省 3.72 GB 内存），逐层流式进显存仅占 **`68 MB`**；自注意力走 **SM89 SageAttention2++ (`D=64`, 实测 `3.37×` 提速)**；默认 `correction_interval=2` 隔步+末步校正（改 `1` = 全步严格对齐，改 `strength=0` = 无 Corrector）。\n5. **8GB 安全分段解码 (`MiniMaxH3SafeAVDecode`)**：`minimax_h3_sol_vae_fp16` + `max_chunk_latents=40`，10s/15s 1080p 0 OOM。\n\n## 实用调参提示\n- **全部 5 个动作/风格 LoRA 默认 BYPASS**，确保 Sulphur-3 零崩坏；\n- 如想再快 20%，可将 `BasicScheduler` 从 `15` 步试降到 `12` 步；\n- 32GB 内存如同时开本地 GGUF 提示词增强，请保持 `local_unload_policy = 执行后卸载`。"
-      ],
-      "widgets_values_named": {
-        "text": "# Sulphur-3 多参单采 · 原生 1080p 8GB 极限加速版\n\n基于 T8 `单采加速版V3` 改造，专治 **RTX 4060 8GB + 32GB RAM** 原生 `1920×1088` 爆显存与龟速：\n\n## 核心 5 重加速（零动作 LoRA 防崩坏）\n1. **底模**：`Sulphur-3_Ref2VA-hybrid_mid_int8_convrot_keepB0-1-49.safetensors`（已修 `ChunkedSage` 混精度探测，中间 47 层全开 Track A2 流式 + SM89 L2 `tc=2048` + E5a 融合 SwiGLU）。\n2. **Morton 安全 Chebyshev 谱缓存 (`step_cache_mode = spectrum`)**：在 15 步中段自动跳过 4~6 个完整 50 层步（仅跑 Block 0），CPU 缓冲 **0 显存占用**，白省 `~35-40%` DiT 耗时（如需严格逐帧对照可改 `off`）。\n3. **单采分步稀疏 (`sol_step_profile = singlepass_15_fast`)**：高噪锁构图 → 中段 `u_shape_fast + aug=0` 全力提速 → 末步回 `uniform + 48-49 稠密` 锁锐度。\n4. **8GB 流式 `SafeCorrector`**：权重按 `bf16_linear_stream` 驻留 CPU（省 3.72 GB 内存），逐层流式进显存仅占 **`68 MB`**；自注意力走 **SM89 SageAttention2++ (`D=64`, 实测 `3.37×` 提速)**；默认 `correction_interval=2` 隔步+末步校正（改 `1` = 全步严格对齐，改 `strength=0` = 无 Corrector）。\n5. **8GB 安全分段解码 (`MiniMaxH3SafeAVDecode`)**：`minimax_h3_sol_vae_fp16` + `max_chunk_latents=40`，10s/15s 1080p 0 OOM。\n\n## 实用调参提示\n- **全部 5 个动作/风格 LoRA 默认 BYPASS**，确保 Sulphur-3 零崩坏；\n- 如想再快 20%，可将 `BasicScheduler` 从 `15` 步试降到 `12` 步；\n- 32GB 内存如同时开本地 GGUF 提示词增强，请保持 `local_unload_policy = 执行后卸载`。"
-      },
-      "color": "#1b263b",
-      "bgcolor": "#0d1b2a"
     }
   ],
   "extra": {
@@ -3784,20 +2333,8 @@
       "bounding": [
         -1520,
         5540,
-        1930,
-        900
-      ]
-    },
-    {
-      "color": "#3f789e",
-      "flags": {},
-      "id": 6,
-      "title": "B站、Youtube:T8star-Aix",
-      "bounding": [
-        -1579.1307373046875,
-        4148.77197265625,
-        2775.45068359375,
-        310.8659362792969
+        1600,
+        920
       ]
     }
   ],
@@ -3849,62 +2386,6 @@
       125,
       4,
       "LATENT"
-    ],
-    [
-      307,
-      159,
-      0,
-      160,
-      0,
-      "STRING"
-    ],
-    [
-      316,
-      132,
-      0,
-      161,
-      0,
-      "FLOAT"
-    ],
-    [
-      321,
-      170,
-      0,
-      166,
-      0,
-      "MODEL"
-    ],
-    [
-      324,
-      166,
-      0,
-      169,
-      0,
-      "MODEL"
-    ],
-    [
-      328,
-      165,
-      0,
-      170,
-      0,
-      "MODEL"
-    ],
-    [
-      329,
-      173,
-      0,
-      169,
-      2,
-      "FLOAT"
-    ],
-    [
-      330,
-      169,
-      0,
-      167,
-      0,
-      "MODEL"
     ],
     [
       261,
@@ -3971,14 +2452,6 @@
       "IMAGE"
     ],
     [
-      315,
-      160,
-      0,
-      136,
-      11,
-      "STRING"
-    ],
-    [
       276,
       115,
       0,
@@ -4001,118 +2474,6 @@
       136,
       14,
       "INT"
-    ],
-    [
-      299,
-      153,
-      0,
-      136,
-      16,
-      "IMAGE"
-    ],
-    [
-      300,
-      154,
-      0,
-      136,
-      17,
-      "IMAGE"
-    ],
-    [
-      301,
-      155,
-      0,
-      136,
-      18,
-      "IMAGE"
-    ],
-    [
-      308,
-      137,
-      0,
-      159,
-      2,
-      "IMAGE"
-    ],
-    [
-      309,
-      151,
-      0,
-      159,
-      3,
-      "IMAGE"
-    ],
-    [
-      310,
-      152,
-      0,
-      159,
-      4,
-      "IMAGE"
-    ],
-    [
-      320,
-      164,
-      0,
-      159,
-      7,
-      "T8_PERFORMANCE_DIRECTOR_CONFIG"
-    ],
-    [
-      314,
-      138,
-      0,
-      159,
-      16,
-      "STRING"
-    ],
-    [
-      317,
-      161,
-      0,
-      159,
-      18,
-      "INT"
-    ],
-    [
-      311,
-      153,
-      0,
-      159,
-      54,
-      "IMAGE"
-    ],
-    [
-      312,
-      154,
-      0,
-      159,
-      55,
-      "IMAGE"
-    ],
-    [
-      313,
-      155,
-      0,
-      159,
-      56,
-      "IMAGE"
-    ],
-    [
-      331,
-      127,
-      0,
-      165,
-      0,
-      "MODEL"
-    ],
-    [
-      332,
-      167,
-      0,
-      200,
-      0,
-      "MODEL"
     ],
     [
       333,
@@ -4201,6 +2562,22 @@
       130,
       1,
       "AUDIO"
+    ],
+    [
+      344,
+      138,
+      0,
+      136,
+      11,
+      "STRING"
+    ],
+    [
+      345,
+      127,
+      0,
+      200,
+      0,
+      "MODEL"
     ]
   ],
   "id": "e3f2b845-8f2c-4b5a-9caf-eac1029d3e7e",
