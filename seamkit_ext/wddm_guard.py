@@ -54,6 +54,7 @@ __all__ = [
     "PreflightResult",
     "system_ram_status",
     "release_memory",
+    "release_idle_models_before_sampling",
     "bump_head_chunks",
     "preflight_high_res",
     "WddmSentinel",
@@ -163,6 +164,114 @@ def release_memory(device=None) -> dict:
     except Exception:
         pass
     return {"gc_collected": int(collected), "reserved_before": before, "reserved_after": after}
+
+
+_TE_CLASS_HINTS = ("clip", "temodel", "qwen", "t5", "llama", "bert", "textencoder")
+_VAE_CLASS_HINTS = ("vae",)
+
+
+def _unwrap_loaded_inner(entry):
+    """Return `(patcher, inner_module)` for a ComfyUI `LoadedModel` or mock entry."""
+    patcher = getattr(entry, "model", None)
+    if patcher is None:
+        return None, None
+    inner = getattr(patcher, "model", None)
+    return patcher, (inner if inner is not None else patcher)
+
+
+def _matches_model_hints(inner, hints: tuple[str, ...]) -> bool:
+    if inner is None:
+        return False
+    if hints is _TE_CLASS_HINTS:
+        try:
+            import comfy.sd1_clip as sd1
+            if isinstance(inner, sd1.SD1ClipModel):
+                return True
+        except Exception:
+            pass
+    name = type(inner).__name__.lower()
+    return any(h in name for h in hints)
+
+
+def release_idle_models_before_sampling(
+    active_patcher=None,
+    *,
+    min_ram_gib: float = 10.0,
+    max_total_ram_gib: float = 48.0,
+    unload_vae_if_low: bool = True,
+    emit: bool = True,
+) -> list[str]:
+    """Unload idle text encoders (and VAEs if RAM is still tight) before DiT sampling.
+
+    On 32 GB machines, ComfyUI's DynamicVRAM keeps Qwen3-VL TE (~14.6 GiB) and VideoVAE
+    (~3.4 GiB) staged alongside the 20.6 GiB H3 DiT + 3.7 GiB SafeCorrector (~42 GiB total),
+    starving physical RAM (< 2-3 GiB) and causing severe WDDM/pagefile thrashing.
+    Conditioning is already computed before sampling starts, so unloading the TE (and idle
+    VAEs when RAM stays below `min_ram_gib`) frees ~15-18 GiB immediately without touching
+    the active diffusion model. Never raises.
+    """
+    if os.environ.get("H3_SEAMKIT_KEEP_IDLE_MODELS", "0") not in ("0", "", "false", "False"):
+        return []
+    freed: list[str] = []
+    try:
+        st_before = system_ram_status()
+        if st_before.total_gib > float(max_total_ram_gib) and st_before.avail_gib >= float(min_ram_gib):
+            return []
+
+        import comfy.model_management as mm
+
+        loaded = getattr(mm, "current_loaded_models", None)
+        if not isinstance(loaded, list) or not loaded:
+            return []
+
+        active_inner = getattr(active_patcher, "model", None) if active_patcher is not None else None
+
+        def _unload_matching(hints: tuple[str, ...]) -> None:
+            for i in range(len(loaded) - 1, -1, -1):
+                entry = loaded[i]
+                patcher, inner = _unwrap_loaded_inner(entry)
+                if patcher is None:
+                    continue
+                if active_patcher is not None and (patcher is active_patcher or inner is active_inner):
+                    continue
+                if not _matches_model_hints(inner, hints):
+                    continue
+                cls_name = type(inner).__name__
+                try:
+                    entry.model_unload()
+                    loaded.pop(i)
+                    freed.append(cls_name)
+                except Exception as exc:
+                    logger.debug("Skipping unload of %s: %s", cls_name, exc)
+
+        _unload_matching(_TE_CLASS_HINTS)
+        if freed:
+            gc.collect()
+
+        if unload_vae_if_low:
+            st_mid = system_ram_status()
+            # On <=48 GiB hosts, unload idle Video/Audio VAE (~3.4 GiB) too before staging the
+            # 20.6 GiB DiT + 3.7 GiB SafeCorrector; VAE reloads in ~1s at decode time.
+            if st_mid.total_gib <= float(max_total_ram_gib) or st_mid.avail_gib < float(min_ram_gib):
+                _unload_matching(_VAE_CLASS_HINTS)
+
+        if freed:
+            gc.collect()
+            try:
+                mm.soft_empty_cache()
+            except Exception:
+                pass
+            st_after = system_ram_status()
+            msg = (
+                f"[SeamKit] 采样前释放闲置模型 ({', '.join(freed)}): "
+                f"可用 RAM {st_before.avail_gib:.1f} -> {st_after.avail_gib:.1f} GiB"
+            )
+            if emit:
+                print(msg, flush=True)
+            logger.info(msg)
+    except Exception as exc:
+        logger.debug("release_idle_models_before_sampling skipped: %s", exc)
+    return freed
 
 
 # ---------------------------------------------------------------------------

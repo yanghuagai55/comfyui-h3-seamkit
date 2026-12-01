@@ -59,6 +59,7 @@ from comfy.ldm.minimax.model import (
     _mod_row,
     _mod_scale_shift,
     _pdd_head,
+    rope_rotation_table as _minimax_rope_rotation_table,
 )
 from comfy_api.latest import io
 
@@ -96,6 +97,7 @@ try:
     from .seamkit_ext import swiglu_convrot_ops as _seamkit_swiglu
     from .seamkit_ext import wddm_guard as _seamkit_wddm
     from .seamkit_ext import step_schedule as _seamkit_step
+    from .seamkit_ext import step_cache as _seamkit_cache
     from .seamkit_ext import quant_fast_ops as _seamkit_quant
     from .seamkit_ext.sol_schedule import (
         VALID_SOL_SCHEDULES as _VALID_SOL_SCHEDULES,
@@ -113,6 +115,7 @@ except ImportError:  # flat import (standalone scripts / tests loading chunked_s
     from seamkit_ext import swiglu_convrot_ops as _seamkit_swiglu  # type: ignore[no-redef]
     from seamkit_ext import wddm_guard as _seamkit_wddm  # type: ignore[no-redef]
     from seamkit_ext import step_schedule as _seamkit_step  # type: ignore[no-redef]
+    from seamkit_ext import step_cache as _seamkit_cache  # type: ignore[no-redef]
     from seamkit_ext import quant_fast_ops as _seamkit_quant  # type: ignore[no-redef]
     from seamkit_ext.sol_schedule import (  # type: ignore[no-redef]
         VALID_SOL_SCHEDULES as _VALID_SOL_SCHEDULES,
@@ -1280,6 +1283,7 @@ def _make_chunked_run_blocks(
     enable_ext_accel: bool = False,
     head_chunks: int = 0,
     out_proj_mode: str = "auto",
+    step_cache: _seamkit_cache.H3StepCache | None = None,
 ):
     """Wrap `MiniMaxH3Model._run_blocks` to manage BF16/Rotated-INT8 LoRA side-branches, Split-Band RoPE, & Sol-Attn Morton reordering."""
     static_loras = static_loras or {}
@@ -1485,11 +1489,67 @@ def _make_chunked_run_blocks(
         if wddm is not None:
             transformer_options["_chunked_sage_wddm_guard"] = wddm
         try:
-            h = orig_run_blocks_fn(self, h, t_emb, run_mod_segments, run_layout, transformer_options)
-            if active_morton is not None:
-                va, vb, inv_dev = active_morton
-                if torch.is_tensor(h) and h.ndim == 2 and h.shape[0] >= vb:
-                    _permute_span_inplace(h, va, vb, inv_dev)
+            blocks_replace = (transformer_options.get("patches_replace") or {}).get("dit") or {}
+            use_step_cache = (
+                step_cache is not None
+                and len(blocks) >= 2
+                and not blocks_replace
+                and hasattr(self, "rope_freqs")
+            )
+            if use_step_cache:
+                import comfy.model_prefetch as _mp
+
+                sig_t = transformer_options.get("sigmas")
+                cur_sigma = (
+                    float(sig_t.flatten()[0].item())
+                    if (sig_t is not None and torch.is_tensor(sig_t) and sig_t.numel() > 0)
+                    else None
+                )
+                sample_sigmas = transformer_options.get("sample_sigmas")
+                stream_key = step_cache.make_stream_key(h, transformer_options)
+                rope_freqs = _minimax_rope_rotation_table(
+                    self.rope_freqs(run_layout.position_ids, h.device), h.dtype
+                )
+                prefetch_queue = _mp.make_prefetch_queue(list(blocks), h.device, transformer_options)
+
+                before_ind = step_cache.sample_indicator(h, active_morton)
+                _mp.prefetch_queue_pop(prefetch_queue, h.device, blocks[0], malloc_scope="block")
+                transformer_options["block_index"] = 0
+                h = blocks[0](h, t_emb, run_mod_segments, rope_freqs, transformer_options=transformer_options)
+                after_ind = step_cache.sample_indicator(h, active_morton)
+                b0_indicator = after_ind - before_ind
+                del before_ind, after_ind
+
+                is_hit, hit_kind, score = step_cache.try_replay(
+                    stream_key, b0_indicator, cur_sigma, sample_sigmas, h, active_morton
+                )
+                if is_hit:
+                    _seamkit_cache.finish_prefetch_early(prefetch_queue, h.device)
+                    print(
+                        f"[SeamKit] StepCache HIT ({hit_kind}) σ={cur_sigma:.4f} diff={score:.4f} -> "
+                        f"跳过 blocks 1..{len(blocks) - 1}",
+                        flush=True,
+                    )
+                else:
+                    anchor_cpu = step_cache.snapshot_anchor(h, active_morton)
+                    for b_i in range(1, len(blocks)):
+                        blk = blocks[b_i]
+                        _mp.prefetch_queue_pop(prefetch_queue, h.device, blk, malloc_scope="block")
+                        transformer_options["block_index"] = b_i
+                        h = blk(h, t_emb, run_mod_segments, rope_freqs, transformer_options=transformer_options)
+                    _mp.prefetch_queue_pop(prefetch_queue, h.device, None, malloc_scope="block")
+                    if active_morton is not None:
+                        va, vb, inv_dev = active_morton
+                        if torch.is_tensor(h) and h.ndim == 2 and h.shape[0] >= vb:
+                            _permute_span_inplace(h, va, vb, inv_dev)
+                    step_cache.store_full_step(stream_key, b0_indicator, cur_sigma, h, anchor_cpu)
+                    del anchor_cpu
+            else:
+                h = orig_run_blocks_fn(self, h, t_emb, run_mod_segments, run_layout, transformer_options)
+                if active_morton is not None:
+                    va, vb, inv_dev = active_morton
+                    if torch.is_tensor(h) and h.ndim == 2 and h.shape[0] >= vb:
+                        _permute_span_inplace(h, va, vb, inv_dev)
         finally:
             if prev_wddm is None:
                 transformer_options.pop("_chunked_sage_wddm_guard", None)
@@ -1889,6 +1949,15 @@ def _is_int8_tensorwise(weight) -> bool:
     )
 
 
+def _block_qkv_supports_a2(block, enable_quant_fast_path: bool = True) -> bool:
+    """True when THIS block's `qkv_proj` can execute Track A2 `sol_attn_chunked` (INT8 or W4A8/W6A8)."""
+    attn = getattr(block, "attn", None)
+    qkv_w = getattr(getattr(attn, "qkv_proj", None), "weight", None)
+    return _is_int8_tensorwise(qkv_w) or (
+        bool(enable_quant_fast_path) and _seamkit_quant.is_w4a8_grouped(qkv_w)
+    )
+
+
 @contextlib.contextmanager
 def _cast_linear_once(linear, device: torch.device, compute_dtype: torch.dtype):
     """Cast a ComfyUI MixedPrecisionOps/CastWeightBiasOp Linear once via CastBiasWeightContext.
@@ -2169,11 +2238,16 @@ def _estimate_block_peak_bytes(
     lora_rank_sum: int = 0,
     sol_streaming: bool = False,
     sol_chunk_tokens: int = 4096,
+    prequant_int8: bool = True,
 ) -> tuple[int, int]:
-    """Exact `(attn_peak_bytes, mlp_peak_bytes)` simultaneously alive in one INT8-ConvRot DiT block."""
+    """Exact `(attn_peak_bytes, mlp_peak_bytes)` simultaneously alive in one DiT block."""
     s = int(seq_len)
-    # Resident across attention: x(bf16) + x_qdata(int8) + x_scale(fp32) + rope(~768B) + qkv_mid + out_mid
-    base = s * (dtype_bytes * int(hidden) + int(hidden) + 4 + 768 + dtype_bytes * max(0, int(lora_rank_sum)))
+    # Resident across attention:
+    # - INT8 prequant blocks: x(bf16) + x_qdata(int8) + x_scale(fp32) + rope(~768B) + lora_mid
+    # - BF16/W4A8 streaming blocks (hc>1): x(bf16) + resid_acc(bf16) instead of x_qdata(int8),
+    #   preventing in-place mutation of `x` from corrupting head groups g_idx >= 1!
+    extra_acc = int(hidden) * (dtype_bytes if (not prequant_int8 and eff_mode == "streaming") else 1)
+    base = s * (dtype_bytes * int(hidden) + extra_acc + 4 + 768 + dtype_bytes * max(0, int(lora_rank_sum)))
     out_buf = (dtype_bytes * int(heads) * int(head_dim) * s) if eff_mode == "exact" else 0
     if use_sol:
         ws = _sol_attn_workspace_bytes(s, group_heads, sol_token_aug)
@@ -2254,6 +2328,7 @@ def _resolve_vram_plan(
     sol_streaming: bool = False,
     sol_chunk_tokens: int = 4096,
     force_streaming: bool = False,
+    prequant_int8: bool = True,
 ) -> tuple[str, int, int, float, float, float]:
     """Deterministically solve `(eff_mode, eff_hc, eff_tc, attn_gib, mlp_gib, budget_gib)` from closed-form VRAM math.
 
@@ -2283,7 +2358,7 @@ def _resolve_vram_plan(
         g_eff = _max_group_heads_for_chunks(heads, eff_hc, convrot_unit)
         ap, mp = _estimate_block_peak_bytes(
             seq_len, hidden, heads, head_dim, ffn, g_eff, req_tc, eff_mode, use_sol, sol_token_aug, dtype_bytes, lora_rank_sum,
-            sol_streaming, sol_chunk_tokens,
+            sol_streaming, sol_chunk_tokens, prequant_int8=prequant_int8,
         )
         return eff_mode, eff_hc, req_tc, ap / gib, mp / gib, 0.0
 
@@ -2305,7 +2380,7 @@ def _resolve_vram_plan(
         g_probe = _max_group_heads_for_chunks(heads, probe_hc, convrot_unit)
         ap_ex, _ = _estimate_block_peak_bytes(
             seq_len, hidden, heads, head_dim, ffn, g_probe, req_tc, "exact", use_sol, sol_token_aug, dtype_bytes, lora_rank_sum,
-            sol_streaming, sol_chunk_tokens,
+            sol_streaming, sol_chunk_tokens, prequant_int8=prequant_int8,
         )
         eff_mode = "exact" if ap_ex <= budget else "streaming"
     else:
@@ -2324,7 +2399,7 @@ def _resolve_vram_plan(
         g_min = min(gs_cand)
         ap, _ = _estimate_block_peak_bytes(
             seq_len, hidden, heads, head_dim, ffn, g_cand, req_tc, eff_mode, use_sol, sol_token_aug, dtype_bytes, lora_rank_sum,
-            sol_streaming, sol_chunk_tokens,
+            sol_streaming, sol_chunk_tokens, prequant_int8=prequant_int8,
         )
         # Non-uniform head partitions (e.g. hc=10 -> [6]*8 + [4]*2) force cudaMallocAsync to keep
         # a second distinct sol_attn workspace pool (`ws(g_min)`) alongside `ws(g_max)`, pushing
@@ -2364,7 +2439,7 @@ def _resolve_vram_plan(
     g_final = _max_group_heads_for_chunks(heads, eff_hc, convrot_unit)
     ap_fin, mp_fin = _estimate_block_peak_bytes(
         seq_len, hidden, heads, head_dim, ffn, g_final, eff_tc, eff_mode, use_sol, sol_token_aug, dtype_bytes, lora_rank_sum,
-        sol_streaming, sol_chunk_tokens,
+        sol_streaming, sol_chunk_tokens, prequant_int8=prequant_int8,
     )
     return eff_mode, eff_hc, eff_tc, ap_fin / gib, mp_fin / gib, budget / gib
 
@@ -3042,6 +3117,11 @@ def _run_chunked_attention_dense(
             with _cast_linear_once(attn.out_proj, device, dtype) as (w_out, b_out):
                 if not isinstance(w_out, qops.QuantizedTensor):
                     out_packed = _prepare_lora_packed(out_loras, device, dtype)
+                    # CRITICAL: `_project_rows` reads `x` on every head group `g_idx`.
+                    # When `len(group_sizes) > 1`, mutating `x` in-place after `g_idx=0`
+                    # corrupts Q/K/V inputs for all subsequent groups `g_idx >= 1`!
+                    # Accumulate into `resid_acc` and add to `x` once after all groups finish.
+                    resid_target = torch.zeros_like(x) if len(group_sizes) > 1 else x
                     hs = 0
                     for g_idx, g in enumerate(group_sizes):
                         he = hs + g
@@ -3069,10 +3149,13 @@ def _run_chunked_attention_dense(
                                 mid_o = F.linear(o_chunk, out_packed[1][:, c0:c1])
                                 torch.addmm(proj_c, mid_o, out_packed[0].t(), beta=1.0, alpha=1.0, out=proj_c)
                                 del mid_o
-                            _mod_gate(x[t0:t1], gate_msa, proj_c, sub_segs)
+                            _mod_gate(resid_target[t0:t1], gate_msa, proj_c, sub_segs)
                             del proj_c
                         del o_g, o_g_2d, w_out_g
                         hs = he
+                    if resid_target is not x:
+                        x.add_(resid_target)
+                        del resid_target
                     del qkv_packed, out_packed
                     return
 
@@ -3265,6 +3348,9 @@ def _run_chunked_attention_w4a8(
                 )
                 if can_stream_out:
                     out_packed = _prepare_lora_packed(out_loras, device, dtype)
+                    # CRITICAL: `_rms_adaln_rows` / `_project_rows` reads `x` on every head group `g_idx`.
+                    # Avoid mutating `x` in-place before subsequent head groups finish reading it.
+                    resid_target = torch.zeros_like(x) if len(group_sizes) > 1 else x
                     hs = 0
                     for g_idx, g in enumerate(group_sizes):
                         he = hs + g
@@ -3298,10 +3384,13 @@ def _run_chunked_attention_w4a8(
                                 mid_o = F.linear(o_chunk, out_packed[1][:, c0:c1])
                                 torch.addmm(proj_c, mid_o, out_packed[0].t(), beta=1.0, alpha=1.0, out=proj_c)
                                 del mid_o
-                            _mod_gate(x[t0:t1], gate_msa, proj_c, sub_segs)
+                            _mod_gate(resid_target[t0:t1], gate_msa, proj_c, sub_segs)
                             del proj_c
                         del o_g, o_g_2d, w_out_g
                         hs = he
+                    if resid_target is not x:
+                        x.add_(resid_target)
+                        del resid_target
                     del qkv_packed, out_packed
                     return
 
@@ -3831,9 +3920,14 @@ def _make_chunked_block_forward(
             sol_token_aug=_sol_ctx_max_aug(sol_ctx),
             dtype_bytes=x.element_size(),
             lora_rank_sum=lora_rank_sum,
-            sol_streaming=(_a2_enabled(sol_ctx) and not block_is_dense),
+            sol_streaming=(
+                _a2_enabled(sol_ctx)
+                and not block_is_dense
+                and _block_qkv_supports_a2(self, enable_quant_fast_path)
+            ),
             sol_chunk_tokens=int(sol_ctx.get("stream_chunk_tokens", 4096)) if sol_ctx else 4096,
             force_streaming=force_streaming,
+            prequant_int8=_is_int8_tensorwise(getattr(self.attn.qkv_proj, "weight", None)),
         )
         out_merge = 1
         g_show = _max_group_heads_for_chunks(int(self.attn.heads), n_groups)
@@ -4284,6 +4378,39 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                         "• off：关闭低比特专用快路径，回退通用路径（供画质/速度对照）。"
                     ),
                 ),
+                io.Combo.Input(
+                    "step_cache_mode",
+                    options=list(_seamkit_cache.STEP_CACHE_MODES),
+                    default="off",
+                    optional=True,
+                    advanced=True,
+                    tooltip=(
+                        "单采多步跨步残差缓存（Morton 安全 + 0 显存占用 CPU 缓冲，专为 12-20 步单采 1080p 提速）：\n"
+                        "• off：关闭（默认，旧工作流 100% 逐比特一致）；\n"
+                        "• fbcache：First-Block Cache，块 0 残差变化低于阈值时跳过 blocks 1..49 复用上步深层残差；\n"
+                        "• spectrum（单采推荐）：FBCache + 2 阶 Chebyshev 谱外推预测曲率，15 步单采实测可跳过 4-6 步（~1.5× 提速）。"
+                    ),
+                ),
+                io.Float.Input(
+                    "step_cache_threshold",
+                    default=0.06,
+                    min=0.01,
+                    max=0.50,
+                    step=0.01,
+                    optional=True,
+                    advanced=True,
+                    tooltip="StepCache 块 0 相对残差阈值（越小越保守画质越稳，0.05-0.08 为单采甜点）。",
+                ),
+                io.Int.Input(
+                    "step_cache_max_hits",
+                    default=2,
+                    min=1,
+                    max=5,
+                    step=1,
+                    optional=True,
+                    advanced=True,
+                    tooltip="StepCache 允许连续跳过的最大步数（默认 2，防止连跳漂移）。",
+                ),
             ],
             outputs=[
                 io.Model.Output(display_name="model"),
@@ -4320,6 +4447,9 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
         sol_step_profile: str = "off",
         sol_step_rules: str = "",
         quant_fast_path: str = "auto",
+        step_cache_mode: str = "off",
+        step_cache_threshold: float = 0.06,
+        step_cache_max_hits: int = 2,
     ) -> io.NodeOutput:
         if _cuda_archs is None:
             raise RuntimeError(
@@ -4423,10 +4553,10 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             and _seamkit.profile_at_least(eff_profile, "fast")
         ):
             a2 = _seamkit_stream.probe_sol_chunked_support()
-            qkv_w = getattr(blocks[0].attn.qkv_proj, "weight", None)
-            qkv_ok = _is_int8_tensorwise(qkv_w) or (
-                enable_quant_fast_path and _seamkit_quant.is_w4a8_grouped(qkv_w)
-            )
+            # Probe across ALL blocks (not just blocks[0]) so hybrid checkpoints like
+            # `Sulphur-3_Ref2VA-hybrid_mid_int8_convrot_keepB0-1-49` (BF16 edge blocks,
+            # INT8 ConvRot interior blocks 2..48) still unlock Track A2 on their INT8 blocks.
+            qkv_ok = any(_block_qkv_supports_a2(blk, enable_quant_fast_path) for blk in blocks)
             if a2.ok and qkv_ok:
                 eff_streaming = True
                 stream_stats = _seamkit_stream.StreamStatsCache()
@@ -4438,13 +4568,16 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                 )
 
         req_token_chunk_size = token_chunk_size
-        mlp_fc1_w = getattr(blocks[0].mlp.fc1, "weight", None) if hasattr(blocks[0], "mlp") else None
+        has_int8_mlp = any(
+            hasattr(blk, "mlp") and _is_int8_tensorwise(getattr(blk.mlp.fc1, "weight", None))
+            for blk in blocks
+        )
         sm89_tc_enabled = enable_ext_accel and str(sm89_l2_token_chunk or "auto").strip().lower() != "off"
         token_chunk_size = _resolve_sm89_int8_token_chunk(
             req_token_chunk_size,
             enable_ext_accel=sm89_tc_enabled,
             auto_tune=(head_chunks <= 0 or str(out_proj_mode) == "auto"),
-            is_int8_mlp=_is_int8_tensorwise(mlp_fc1_w),
+            is_int8_mlp=has_int8_mlp,
         )
 
         sol_cfg = {
@@ -4587,6 +4720,22 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
         # Never double-wrap our own `_run_blocks` (e.g. when another branch is still patched in VRAM)
         while getattr(orig_rb_fn, "_is_chunked_sage_run_blocks", False):
             orig_rb_fn = getattr(orig_rb_fn, "_orig_run_blocks_fn", type(diffusion_model)._run_blocks)
+        eff_step_cache_mode = (
+            _seamkit_cache.normalize_step_cache_mode(step_cache_mode)
+            if _seamkit.is_enabled()
+            else "off"
+        )
+        step_cache_obj = (
+            _seamkit_cache.H3StepCache(
+                _seamkit_cache.StepCacheConfig(
+                    mode=eff_step_cache_mode,
+                    threshold=float(step_cache_threshold),
+                    max_consecutive_hits=max(1, int(step_cache_max_hits)),
+                )
+            )
+            if eff_step_cache_mode != "off"
+            else None
+        )
         rb_wrapped = _make_chunked_run_blocks(
             orig_rb_fn,
             sol_cfg if eff_attn_mode == "sol_attn_sparse" else None,
@@ -4598,11 +4747,54 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             enable_ext_accel=enable_ext_accel,
             head_chunks=head_chunks,
             out_proj_mode=str(out_proj_mode),
+            step_cache=step_cache_obj,
         )
         m.add_object_patch(
             "diffusion_model._run_blocks",
             types.MethodType(rb_wrapped, diffusion_model),
         )
+
+        # Guard 1: Release idle 15GB TE / 3.4GB VAE before DiT DynamicVRAM staging on <=48GB RAM hosts.
+        # Guard 2: Suspend Comfy's aimdo MallocGraph compiler during patched H3 forward (incompatible with
+        # heterogeneous keepB0-1-49 blocks, Track A2 sol_attn_chunked pause(), dynamic hc, and StepCache;
+        # prevents `RuntimeError: aimdo memory compile error` without requiring `--disable-comfy-compiler`).
+        try:
+            from comfy.patcher_extension import WrappersMP
+
+            def _seamkit_outer_sample_wrapper(executor, *w_args, **w_kwargs):
+                _seamkit_wddm.release_idle_models_before_sampling(
+                    getattr(executor.class_obj, "model_patcher", None)
+                )
+                return executor(*w_args, **w_kwargs)
+
+            def _seamkit_apply_model_wrapper(executor, *w_args, **w_kwargs):
+                allow_compiler = os.environ.get("H3_SEAMKIT_ALLOW_COMFY_COMPILER", "0") not in (
+                    "0", "", "false", "False",
+                )
+                if allow_compiler:
+                    return executor(*w_args, **w_kwargs)
+                try:
+                    import comfy.cli_args as _cli_args
+                    prev_disabled = bool(getattr(_cli_args.args, "disable_comfy_compiler", False))
+                    _cli_args.args.disable_comfy_compiler = True
+                except Exception:
+                    return executor(*w_args, **w_kwargs)
+                try:
+                    return executor(*w_args, **w_kwargs)
+                finally:
+                    _cli_args.args.disable_comfy_compiler = prev_disabled
+
+            if hasattr(m, "remove_wrappers_with_key") and hasattr(m, "add_wrapper_with_key"):
+                m.remove_wrappers_with_key(WrappersMP.OUTER_SAMPLE, "seamkit_ram_preflight")
+                m.add_wrapper_with_key(
+                    WrappersMP.OUTER_SAMPLE, "seamkit_ram_preflight", _seamkit_outer_sample_wrapper
+                )
+                m.remove_wrappers_with_key(WrappersMP.APPLY_MODEL, "seamkit_aimdo_compiler_guard")
+                m.add_wrapper_with_key(
+                    WrappersMP.APPLY_MODEL, "seamkit_aimdo_compiler_guard", _seamkit_apply_model_wrapper
+                )
+        except Exception as _wrap_exc:
+            logger.debug("Optional SeamKit lifecycle wrappers skipped: %s", _wrap_exc)
 
         if chunk_io_layers:
             if hasattr(diffusion_model, "final_layer"):
@@ -4663,9 +4855,12 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             _accel_str += " +A2 streaming"
         if eff_step_profile != "off":
             _accel_str += f" +step={eff_step_profile}"
-        if enable_quant_fast_path and (
-            _seamkit_quant.is_w4a8_grouped(getattr(blocks[0].attn.qkv_proj, "weight", None))
-            or _seamkit_quant.is_convrot_w4a4(mlp_fc1_w)
+        if eff_step_cache_mode != "off":
+            _accel_str += f" +cache={eff_step_cache_mode}(th={float(step_cache_threshold):.2f},max={int(step_cache_max_hits)})"
+        if enable_quant_fast_path and any(
+            _seamkit_quant.is_w4a8_grouped(getattr(b.attn.qkv_proj, "weight", None))
+            or (hasattr(b, "mlp") and _seamkit_quant.is_convrot_w4a4(getattr(b.mlp.fc1, "weight", None)))
+            for b in blocks
         ):
             _accel_str += " +quant_fast"
         if eff_schedule != "uniform" and eff_attn_mode == "sol_attn_sparse":

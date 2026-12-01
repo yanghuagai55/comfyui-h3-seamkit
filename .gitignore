@@ -1,5 +1,6 @@
 ﻿# 编辑器 / 系统
 .trae-html-share-packages/
+.workbuddy/
 .idea/
 .vscode/
 Thumbs.db
@@ -18,12 +19,21 @@ build/
 *.lib
 *.exp
 
-# 交接与一次性任务书（本地留档，不进仓库）
+# 交接书、任务书、一次性开发计划与本地诊断日志（本地留档，不进仓库）
 docs/SESSION_LOG_*.md
 docs/ROUTE3_A100_TASK_SPEC.md
 docs/ROUTE3_READINESS.md
+docs/A100_LORA_TRAINING_PLAN.md
+docs/AMD_MI300X_V3_ACTION_LORA_PLAN.md
+docs/LOCAL_4060_FAST_A2_VAE_DIAGNOSIS_*.md
+docs/V3_EXTREME_8GB_EXPLORATION_ROADMAP.md
+docs/V3_LONG_HORIZON_1000STEP_AND_LIMB_FIX_PLAN.md
+docs/V3_REAL_SAKUGA_TEACHER_INGESTION_SPEC.md
+docs/V3_VERIFICATION_AND_HANDOFF_GUIDE.md
 *HANDOVER*
+*HANDOFF*
 *交接*
+*TASK_SPEC*
 
 # 本地训练素材
 /hoyo_teacher_kit/

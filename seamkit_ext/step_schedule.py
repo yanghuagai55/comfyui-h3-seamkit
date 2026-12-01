@@ -37,6 +37,7 @@ STEP_PROFILES: tuple[str, ...] = (
     "off",
     "early_fast_late_sharp",
     "high_dense_mid_fast_low_sharp",
+    "singlepass_15_fast",
     "custom",
 )
 
@@ -112,6 +113,42 @@ _PRESET_RULES: dict[str, tuple[StepRule, ...]] = {
             tau_min=0.95,
             min_token_aug=64,
             layer_schedule="uniform",
+        ),
+    ),
+    "singlepass_15_fast": (
+        # Calibrated for MiniMax H3 single-pass `shift_video=12.0` (15 steps: σ = 1.000 -> 0.463).
+        # High noise (steps 2-4 after dense steps 0-1): tight uniform lock
+        StepRule(
+            sigma_ge=0.96,
+            mode="sparse",
+            dtau=-0.15,
+            tau_min=1.00,
+            min_token_aug=64,
+            layer_schedule="uniform",
+        ),
+        # Mid noise (steps 5-11): balanced U-shape with aug=64 (fast without smearing anime lineart)
+        StepRule(
+            sigma_ge=0.76,
+            mode="sparse",
+            dtau=0.05,
+            min_token_aug=64,
+            layer_schedule="u_shape_balanced",
+        ),
+        # Low-noise refinement (steps 12-13, σ=0.75/0.65): tight uniform + dense edge/tail blocks
+        StepRule(
+            sigma_ge=0.55,
+            mode="sparse",
+            dtau=-0.25,
+            tau_min=0.95,
+            min_token_aug=64,
+            layer_schedule="uniform",
+            extra_dense_spec="0-1,48-49",
+        ),
+        # Final step (step 14, σ=0.463 < 0.55): 100% dense (aligns with T8 end_percent=0.9, erases 128px seam)
+        StepRule(
+            sigma_ge=0.0,
+            mode="dense",
+            a3_enabled=False,
         ),
     ),
 }
