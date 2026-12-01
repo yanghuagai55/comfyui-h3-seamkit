@@ -2,8 +2,10 @@
 # Copyright (C) 2026 comfyui-h3-seamkit contributors
 """Track E5a: `SwiGLU + ConvRot-256 + row-wise INT8` — ctypes DLL with eager fallback.
 
-Two backends behind one call:
+Three backends behind one call:
 
+* **Comfy Kitchen** — optional native CUDA SwiGLU quantizer, selected by the
+  model path when the installed backend supports `input_act`.
 * **cuda** — `csrc/swiglu_convrot_cuda.cu` compiled by nvcc into an independent DLL
   (no PyTorch C++ ABI, no `comfy_kitchen` headers). One CTA per row, the rotated row
   lives in dynamic shared memory, so `silu(g)*u` never lands in HBM.
@@ -18,11 +20,13 @@ from __future__ import annotations
 
 import ctypes
 import glob
+import inspect
 import hashlib
 import logging
 import os
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 import torch
@@ -243,29 +247,57 @@ def swiglu_convrot_int8_eager(fc1_out: torch.Tensor) -> tuple[torch.Tensor, torc
 # Fused entry point
 # ---------------------------------------------------------------------------
 
-def swiglu_convrot_int8(fc1_out: torch.Tensor, *, prefer_cuda: bool = True):
+@lru_cache(maxsize=1)
+def _kitchen_swiglu_quantizer():
+    try:
+        from comfy_kitchen.backends import cuda
+
+        quantize = cuda.quantize_int8_rowwise_convrot64
+        if getattr(cuda, "_C", None) is not None and "input_act" in inspect.signature(quantize).parameters:
+            return quantize
+    except (AttributeError, ImportError, TypeError, ValueError):
+        pass
+    return None
+
+
+def swiglu_convrot_int8(
+    fc1_out: torch.Tensor, *, prefer_cuda: bool = True, allow_eager_fallback: bool = True,
+    prefer_kitchen: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Fused `SiLU(g)*u -> ConvRot-256 -> row-wise INT8` over the last dim.
 
     Returns `(xq, s)` with `xq` int8 `[..., K/2]` and `s` fp32 `[..., 1]`, matching
-    `swiglu_convrot_int8_eager` elementwise (up to rounding ties).
+    `swiglu_convrot_int8_eager` to within one quantization level.
+    `prefer_kitchen` tries the installed fused CUDA quantizer before the DLL.
+    With `allow_eager_fallback=False`, an unavailable CUDA path returns `None`.
     """
     k2 = int(fc1_out.shape[-1])
     if k2 % 512:
         raise ValueError(f"swiglu_convrot_int8: last dim {k2} is not 2 x (256 * n)")
-    k = k2 // 2
-
-    if not prefer_cuda or not fc1_out.is_cuda or fc1_out.dtype != torch.bfloat16:
+    if prefer_cuda and fc1_out.is_cuda and fc1_out.dtype == torch.bfloat16:
+        quantize = _kitchen_swiglu_quantizer() if prefer_kitchen else None
+        if quantize is not None:
+            xq, scale = quantize(fc1_out.reshape(-1, k2).contiguous(), 256, input_act="swiglu")
+            lead_shape = fc1_out.shape[:-1]
+            return xq.view(lead_shape + (k2 // 2,)), scale.view(lead_shape + (1,))
+        quantized = _swiglu_convrot_int8_cuda(fc1_out, k2 // 2)
+        if quantized is not None:
+            return quantized
+    if allow_eager_fallback:
         return swiglu_convrot_int8_eager(fc1_out)
+    return None
 
+
+def _swiglu_convrot_int8_cuda(fc1_out: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor] | None:
     lib = load_swiglu_lib()
     if lib is None:
-        return swiglu_convrot_int8_eager(fc1_out)
+        return None
     if k > cuda_max_k():
-        logger.info("swiglu_convrot: K=%d exceeds GPU shared memory, eager fallback", k)
-        return swiglu_convrot_int8_eager(fc1_out)
+        logger.info("swiglu_convrot: K=%d exceeds GPU shared memory", k)
+        return None
 
     x = fc1_out if fc1_out.is_contiguous() else fc1_out.contiguous()
-    lead = int(x.numel()) // k2
+    lead = int(x.numel()) // (2 * k)
     xq = torch.empty((lead, k), dtype=torch.int8, device=x.device)
     s = torch.empty((lead, 1), dtype=torch.float32, device=x.device)
 
@@ -278,8 +310,8 @@ def swiglu_convrot_int8(fc1_out: torch.Tensor, *, prefer_cuda: bool = True):
         ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream),
     )
     if rc != 0:
-        logger.warning("swiglu_convrot kernel rc=%d, eager fallback", rc)
-        return swiglu_convrot_int8_eager(fc1_out)
+        logger.warning("swiglu_convrot kernel rc=%d", rc)
+        return None
 
     out_shape = tuple(fc1_out.shape[:-1]) + (k,)
     return xq.view(out_shape), s.view(tuple(fc1_out.shape[:-1]) + (1,))

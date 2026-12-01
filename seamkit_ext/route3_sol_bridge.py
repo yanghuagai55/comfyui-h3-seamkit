@@ -48,7 +48,7 @@ ENV_MAX_SIGMA = "H3_SEAMKIT_ROUTE3_MAX_SIGMA"
 ENV_MIN_TOKENS = "H3_SEAMKIT_ROUTE3_MIN_TOKENS"
 
 DEFAULT_MAX_SIGMA = 0.65   # 只在二采精修 / 一采中后段启用，高噪声首步的运动掩码会误判
-DEFAULT_MIN_TOKENS = 24576  # 低于此长度 β 的收益撑不起 sink 覆盖的额外精确块
+DEFAULT_MIN_TOKENS = 24576  # Route 3 + Sol-Attn 压缩后保留的最短序列
 
 
 # --------------------------------------------------------------------------- #
@@ -362,11 +362,12 @@ class Route3LayoutView:
     于是 `vid_span is None`，prefix/audio 行的精确注意力 sink 直接丢失。
 
     `signature = None` 是**刻意**的：Morton 置换会把压缩尾段打散，而 `key_bias` + sink 都要求
-    带偏置的块保持连续，所以 A3 步骤必须关掉 Morton。
+    带偏置的块保持连续，所以 A3 步骤关掉 Morton。
     """
 
-    def __init__(self, position_ids, va: int, s_kept: int):
+    def __init__(self, position_ids, va: int, s_kept: int, audio_span=None):
         self.position_ids = position_ids
+        self.audio_span = audio_span
         self.segments = [(0, int(va), "prefix"), (int(va), int(s_kept), "video")]
         self.seq_len = int(s_kept)
         self.signature = None
@@ -375,8 +376,8 @@ class Route3LayoutView:
         raise AttributeError(name)
 
 
-def route3_layout_view(position_ids, va: int, s_kept: int) -> Route3LayoutView:
-    return Route3LayoutView(position_ids, va, s_kept)
+def route3_layout_view(position_ids, va: int, s_kept: int, audio_span=None) -> Route3LayoutView:
+    return Route3LayoutView(position_ids, va, s_kept, audio_span=audio_span)
 
 
 # --------------------------------------------------------------------------- #

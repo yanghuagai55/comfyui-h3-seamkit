@@ -143,6 +143,28 @@ def test_fallback_path_is_used_for_non_bf16():
 # Performance + VRAM
 # ---------------------------------------------------------------------------
 
+def test_fc2_rotated_lora_matches_bf16():
+    _require_cuda()
+    from rot_lora_ops import load_rot_lora_cuda_lib, pre_rotate_lora_down, rot_int8_lora_down
+
+    assert load_rot_lora_cuda_lib() is not None
+    rng = torch.Generator(device="cuda").manual_seed(14336)
+    kw = {"device": "cuda", "dtype": torch.bfloat16, "generator": rng}
+    fc1 = torch.randn(128, 2 * K_DEFAULT, **kw)
+    a = torch.randn(64, K_DEFAULT, **kw) * 0.02
+    b = torch.randn(5376, 64, **kw) * 0.02
+    gate, up = fc1.float().chunk(2, dim=-1)
+    act = (F.silu(gate) * up).to(fc1.dtype)
+    reference = F.linear(F.linear(act, a), b)
+
+    x_q, x_scale = ops.swiglu_convrot_int8(fc1)
+    a_rot = pre_rotate_lora_down(a, group_size=256)
+    actual = F.linear(rot_int8_lora_down(x_q, x_scale, a_rot, backend="cuda"), b)
+    cos = float(F.cosine_similarity(actual.float().flatten(), reference.float().flatten(), dim=0))
+    print(f"\n[Track E5a] fc2 LoRA cos vs BF16={cos:.7f}")
+    assert cos >= 0.999
+
+
 def _bench(fn, reps=8):
     for _ in range(2):
         fn()
@@ -154,6 +176,28 @@ def _bench(fn, reps=8):
     e1.record()
     torch.cuda.synchronize()
     return e0.elapsed_time(e1) / reps
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_kitchen_quantizer_matches_dll():
+    _require_cuda()
+    from unittest.mock import patch
+
+    if ops._kitchen_swiglu_quantizer() is None:
+        pytest.skip("installed Comfy Kitchen has no fused SwiGLU quantizer")
+    torch.manual_seed(29)
+    x = torch.randn(2, 19, 2 * K_DEFAULT, dtype=torch.bfloat16, device="cuda")
+    ref_q, ref_s = ops.swiglu_convrot_int8(x, allow_eager_fallback=False)
+    with patch.object(ops, "_swiglu_convrot_int8_cuda", side_effect=AssertionError("expected Kitchen")):
+        q, s = ops.swiglu_convrot_int8(x, prefer_kitchen=True, allow_eager_fallback=False)
+    assert q.shape == ref_q.shape and q.dtype == torch.int8
+    assert s.shape == ref_s.shape and s.dtype == torch.float32
+    assert (q.short() - ref_q.short()).abs().max().item() <= 1
+    torch.testing.assert_close(s, ref_s, rtol=1e-3, atol=1e-8)
+    with patch.object(ops, "_kitchen_swiglu_quantizer", return_value=None):
+        fallback_q, fallback_s = ops.swiglu_convrot_int8(x, prefer_kitchen=True, allow_eager_fallback=False)
+    torch.testing.assert_close(fallback_q, ref_q)
+    torch.testing.assert_close(fallback_s, ref_s)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -212,6 +256,8 @@ if __name__ == "__main__":
         test_kernel_matches_eager_reference,
         test_eager_matches_itself_and_rejects_bad_width,
         test_fallback_path_is_used_for_non_bf16,
+        test_fc2_rotated_lora_matches_bf16,
+        test_kitchen_quantizer_matches_dll,
         test_speedup_and_vram_vs_two_pass,
     ):
         _run(f)

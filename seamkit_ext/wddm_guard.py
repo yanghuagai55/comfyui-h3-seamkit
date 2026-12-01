@@ -213,6 +213,7 @@ def preflight_high_res(
     device=None,
     ram_probe=None,
     allow_hc_bump: bool = False,
+    override_exact: bool = False,
     emit: bool = True,
 ) -> PreflightResult:
     """Guard the first high-resolution forward against AIMDO VBAR mapping failures.
@@ -221,9 +222,10 @@ def preflight_high_res(
     activation shape, which forces AIMDO to recompile its malloc graph — the very thing we
     are trying to protect. Forcing `out_proj=streaming` is shape-neutral and therefore safe
     to apply automatically. Set `H3_SEAMKIT_AUTO_HC_BUMP=1` to opt into the bump.
+    `override_exact` also forces streaming for an explicit exact request under low RAM.
     """
     seq_len = int(seq_len)
-    hc = max(1, int(head_chunks or 1))
+    hc = max(0, int(head_chunks or 0))
     mode = str(out_proj_mode or "auto")
 
     if seq_len < int(min_seq):
@@ -245,17 +247,17 @@ def preflight_high_res(
         want_bump = bool(allow_hc_bump) or os.environ.get("H3_SEAMKIT_AUTO_HC_BUMP", "0") not in (
             "0", "", "false", "False",
         )
-        if want_bump:
+        if want_bump and hc > 0:
             hc = bump_head_chunks(hc, heads)
             bump = True
-        if mode == "auto":
+        if mode == "auto" or (override_exact and mode == "exact"):
             mode = "streaming"
             forced = True
         warn = (
             f"high-res preflight: only {avail:.1f} GiB RAM available "
             f"(< {min_ram_gib:.1f}); AIMDO VBAR may fail with "
             f"'cuMemSetAccess device not ready / malloc_graph'. "
-            f"Close background apps. -> head_chunks={hc} out_proj={mode}"
+            f"Close background apps. -> head_chunks={hc or 'auto'} out_proj={mode}"
         )
         if emit:
             print(_yellow(warn), flush=True)

@@ -196,6 +196,192 @@ def test_stats_cache_lifecycle():
     assert len(cache) == 0
 
 
+def test_stats_cache_head_slice_survives_hc_change():
+    """Bug 1 regression: changing hc (3 -> 4) between Step 2 and Step 3 must still hit 100%."""
+    cache = stream_mod.StreamStatsCache()
+    sig = stream_mod.stats_signature(152635, 1280, 152635, "cuda:0", cond_tag="[0]")
+    assert cache.sync(sig, 0.85) is True
+
+    # Step 1 & 2: hc=3 -> head groups [0:20], [20:40], [40:56]
+    km_full = torch.arange(56 * 128, dtype=torch.float32).view(56, 128)
+    vsc_full = km_full * 0.01 + 1.0
+    hs = 0
+    for g in (20, 20, 16):
+        key = stream_mod.HeadSliceKey(block_idx=7, head_start=hs, head_count=g)
+        assert cache.get(key) is None
+        cache.put(key, km_full[hs : hs + g], vsc_full[hs : hs + g])
+        hs += g
+    assert len(cache) == 1
+
+    # Step 3: hc dynamically bumps to 4 -> head groups [0:14], [14:28], [28:42], [42:56]
+    assert cache.sync(sig, 0.20) is False
+    hits_before = cache.hits
+    misses_before = cache.misses
+    for i in range(4):
+        hs = i * 14
+        key = stream_mod.HeadSliceKey(block_idx=7, head_start=hs, head_count=14)
+        got = cache.get(key)
+        assert got is not None, f"hc=4 group {i} [{hs}:{hs + 14}] missed after hc=3 warm-up!"
+        assert torch.equal(got[0], km_full[hs : hs + 14])
+        assert torch.equal(got[1], vsc_full[hs : hs + 14])
+        # Mutating returned clone must not corrupt cache
+        got[0].zero_()
+    assert cache.hits == hits_before + 4
+    assert cache.misses == misses_before
+    # Verify cache was not mutated by caller's in-place zero_()
+    check = cache.get(stream_mod.HeadSliceKey(block_idx=7, head_start=0, head_count=14))
+    assert check is not None and torch.equal(check[0], km_full[:14])
+
+
+def test_dense_blocks_only_disables_streaming_for_those_blocks():
+    """Bug 1 regression: dense_blocks={48,49} must NOT force blocks 0..47 off streaming hc=3,
+    AND must NEVER drop hc downward on dense blocks when sol_streaming=False (prevents 8GB OOM)."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA for 8GB VRAM plan check")
+    dev = torch.device("cuda")
+    # Simulate RTX 4060 8GB: S=152,635, LoRA_R=82, sol_dense_blocks={48, 49}
+    sol_ctx = {"streaming": True, "dense_blocks": frozenset({48, 49}), "token_aug": 64}
+    for bidx in (0, 24, 47):
+        block_is_dense = bidx in sol_ctx["dense_blocks"]
+        assert block_is_dense is False
+        _, hc_sparse, _, _, _, _ = cs._resolve_vram_plan(
+            head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=152635,
+            hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
+            use_sol=True, sol_token_aug=64, dtype_bytes=2, lora_rank_sum=82,
+            sol_streaming=(cs._a2_enabled(sol_ctx) and not block_is_dense),
+            sol_chunk_tokens=4096,
+        )
+        # On 8GB GPU this stays at hc=3 (not bumped to 4); on larger GPUs hc<=3.
+        assert hc_sparse <= 3, f"block {bidx} unexpectedly bumped to hc={hc_sparse}"
+
+    # Verify dense blocks when sol_streaming=False keep EXACT same hc as sparse blocks (NEVER drop hc 4->3 or 10->6!)
+    for seq_len in (152476, 228000):
+        sol_ctx_off = {"streaming": False, "dense_blocks": frozenset({48, 49}), "token_aug": 64}
+        _, hc_b0, _, _, _, _ = cs._resolve_vram_plan(
+            head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=seq_len,
+            hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
+            use_sol=(sol_ctx_off is not None), sol_token_aug=64, dtype_bytes=2, lora_rank_sum=82,
+            sol_streaming=(cs._a2_enabled(sol_ctx_off) and (0 not in sol_ctx_off["dense_blocks"])),
+            sol_chunk_tokens=4096,
+        )
+        _, hc_b48, _, _, _, _ = cs._resolve_vram_plan(
+            head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=seq_len,
+            hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
+            use_sol=(sol_ctx_off is not None), sol_token_aug=64, dtype_bytes=2, lora_rank_sum=82,
+            sol_streaming=(cs._a2_enabled(sol_ctx_off) and (48 not in sol_ctx_off["dense_blocks"])),
+            sol_chunk_tokens=4096,
+        )
+        assert hc_b48 == hc_b0, f"S={seq_len}: dense block 48 hc={hc_b48} drifted from block 0 hc={hc_b0}!"
+
+    total_vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+    if total_vram_gib <= 9.0:
+        _, hc_old_bug, _, _, _, _ = cs._resolve_vram_plan(
+            head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=152635,
+            hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
+            use_sol=True, sol_token_aug=64, dtype_bytes=2, lora_rank_sum=82,
+            sol_streaming=False, sol_chunk_tokens=4096,
+        )
+        assert hc_old_bug == 4 and hc_sparse == 3, (
+            f"expected 8GB fix to keep hc=3 vs non-streaming hc=4, got sparse={hc_sparse} non_stream={hc_old_bug}"
+        )
+
+
+def test_staged_sageattn_releases_qk_before_v_projection():
+    """Refcount regression: `_attend_group([q, k], None, make_v, ...)` must free BF16 Q/K BEFORE `make_v()` runs."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    import weakref
+
+    dev = torch.device("cuda")
+    torch.cuda.synchronize()
+    q = torch.randn(1, 4096, 8, 128, dtype=torch.bfloat16, device=dev)
+    k = torch.randn(1, 4096, 8, 128, dtype=torch.bfloat16, device=dev)
+    q_ref = weakref.ref(q)
+    k_ref = weakref.ref(k)
+    qk_bytes = q.nbytes + k.nbytes
+    alloc_before = torch.cuda.memory_allocated(dev)
+    observed = {}
+
+    def _make_v():
+        observed["q_alive"] = q_ref() is not None
+        observed["k_alive"] = k_ref() is not None
+        observed["alloc_inside_v"] = torch.cuda.memory_allocated(dev)
+        return torch.randn(1, 4096, 8, 128, dtype=torch.bfloat16, device=dev)
+
+    qk_box = [q, k]
+    del q, k
+    out = cs._attend_group(qk_box, None, _make_v, torch.bfloat16, sol_ctx=None, block_idx=48)
+    assert out.shape == (1, 4096, 8, 128)
+    assert observed["q_alive"] is False and observed["k_alive"] is False, (
+        f"BF16 Q/K leaked past quantization into make_v(): {observed}"
+    )
+    # Q/K BF16 freed (2x) while INT8 Q/K allocated (1x) -> net allocated drops by ~0.5 * qk_bytes
+    assert observed["alloc_inside_v"] < alloc_before - int(0.35 * qk_bytes), (
+        f"expected VRAM drop before V projection: before={alloc_before}, inside_v={observed['alloc_inside_v']}"
+    )
+
+
+def test_15s_1080p_8gb_avoids_uneven_hc10_and_caps_mlp_tc():
+    """WDDM 8GB spill regression: 15s S=224,341 must reject uneven hc=10 ([6]*8+[4]*2) in favor
+    of uniform hc=14 ([4]*14) and cap MLP tc=16384 -> 2048 on S>=100k."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    dev = torch.device("cuda")
+    total_vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+    if total_vram_gib > 9.0:
+        pytest.skip(f"8GB-specific test (GPU has {total_vram_gib:.1f} GiB)")
+
+    mode15, hc15, tc15, ap15, mp15, _ = cs._resolve_vram_plan(
+        head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=224341,
+        hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
+        use_sol=True, sol_token_aug=64, dtype_bytes=2, lora_rank_sum=82,
+        sol_streaming=False, sol_chunk_tokens=4096,
+    )
+    assert mode15 == "streaming" and hc15 == 14, f"expected uniform hc=14 on 15s 8GB, got hc={hc15}"
+    assert tc15 == 2048, f"expected MLP tc capped to 2048 on 15s 8GB, got tc={tc15}"
+    assert ap15 < 5.10 and mp15 < 2.50, f"unexpected 15s estimates: attn={ap15:.2f} mlp={mp15:.2f}"
+
+    mode10, hc10, tc10, ap10, mp10, _ = cs._resolve_vram_plan(
+        head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=152476,
+        hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
+        use_sol=True, sol_token_aug=64, dtype_bytes=2, lora_rank_sum=82,
+        sol_streaming=False, sol_chunk_tokens=4096,
+    )
+    assert mode10 == "streaming" and hc10 == 4, f"expected uniform hc=4 on 10s 8GB, got hc={hc10}"
+    assert tc10 == 2048, f"expected MLP tc capped to 2048 on 10s 8GB, got tc={tc10}"
+    assert mp10 < 1.80, f"unexpected 10s MLP estimate: {mp10:.2f}"
+
+
+def test_sm89_int8_token_chunk_auto_cap():
+    """SM89 (<=16 GiB) INT8 auto-tune caps token_chunk 16384 -> 2048; respects off/manual/non-SM89."""
+    gib8 = 8 * (1024 ** 3)
+    gib24 = 24 * (1024 ** 3)
+    # RTX 4060 8GB SM89 INT8 -> caps to 2048
+    assert cs._resolve_sm89_int8_token_chunk(
+        16384, enable_ext_accel=True, auto_tune=True, is_int8_mlp=True, arch="sm89", total_vram_bytes=gib8
+    ) == 2048
+    # Preserves smaller explicit tc
+    assert cs._resolve_sm89_int8_token_chunk(
+        1024, enable_ext_accel=True, auto_tune=True, is_int8_mlp=True, arch="sm89", total_vram_bytes=gib8
+    ) == 1024
+    # Disabled when accel=off (H3_SEAMKIT_PATCH=0), manual override, non-INT8, non-SM89, or 24GB 4090
+    assert cs._resolve_sm89_int8_token_chunk(
+        16384, enable_ext_accel=False, auto_tune=True, is_int8_mlp=True, arch="sm89", total_vram_bytes=gib8
+    ) == 16384
+    assert cs._resolve_sm89_int8_token_chunk(
+        16384, enable_ext_accel=True, auto_tune=False, is_int8_mlp=True, arch="sm89", total_vram_bytes=gib8
+    ) == 16384
+    assert cs._resolve_sm89_int8_token_chunk(
+        16384, enable_ext_accel=True, auto_tune=True, is_int8_mlp=False, arch="sm89", total_vram_bytes=gib8
+    ) == 16384
+    assert cs._resolve_sm89_int8_token_chunk(
+        16384, enable_ext_accel=True, auto_tune=True, is_int8_mlp=True, arch="sm80", total_vram_bytes=gib8
+    ) == 16384
+    assert cs._resolve_sm89_int8_token_chunk(
+        16384, enable_ext_accel=True, auto_tune=True, is_int8_mlp=True, arch="sm89", total_vram_bytes=gib24
+    ) == 16384
+
+
 def test_gather_rope_rows_t1_and_6d_safe():
     """`_gather_rope_rows` must pick dim=1 for H3 `[1, T, 1, 48, 2, 2]` even when T == 1."""
     rope_t1 = torch.randn(1, 1, 1, 48, 2, 2)
@@ -553,6 +739,66 @@ def test_second_step_is_single_pass():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_second_step_survives_hc_change_cuda():
+    """Real CUDA `sol_attn_chunked`: warm step with hc=2 -> hc=4 MUST stay 1-pass per group."""
+    _require_cuda()
+    dev = torch.device("cuda")
+    t, total_h, dim, dim_in = 4096, 8, 128, 512
+
+    x = _correlated_input(t, dim_in, 32, seed=47)
+    gen = torch.Generator(device=dev).manual_seed(48)
+    w_q = torch.randn(total_h * dim, dim_in, device=dev, generator=gen, dtype=torch.bfloat16) * 0.05
+    w_k = torch.randn(total_h * dim, dim_in, device=dev, generator=gen, dtype=torch.bfloat16) * 0.05
+    w_v = torch.randn(total_h * dim, dim_in, device=dev, generator=gen, dtype=torch.bfloat16) * 0.05
+    qw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    kw = torch.randn(dim, device=dev, generator=gen, dtype=torch.float32) * 0.1 + 1.0
+    rope = _rope_table(t, seed=49)
+    perm, inv = _morton(t, dev)
+
+    def _run_groups(group_sizes, cache, counter):
+        outs = []
+        hs = 0
+        for g in group_sizes:
+            c0, c1 = hs * dim, (hs + g) * dim
+
+            def _chunk(rows, t0, t1, _c0=c0, _c1=c1):
+                xs = x[t0:t1] if rows is None else x.index_select(0, rows)
+                return torch.cat((xs @ w_q[_c0:_c1].t(), xs @ w_k[_c0:_c1].t(), xs @ w_v[_c0:_c1].t()), dim=-1)
+
+            out_g = stream_mod.run_morton_chunked_sol_attn(
+                _chunk, t=t, h=g, rope_freqs=rope, qk_norm_weights=(qw, kw),
+                row_perm=perm, inv_perm=inv, va=0, vb=t,
+                tau=1.3, rope_eps=1e-5, token_aug=0,
+                stats_cache=cache,
+                stats_key=stream_mod.HeadSliceKey(block_idx=3, head_start=hs, head_count=g),
+                pass_counter=counter,
+            )
+            outs.append(out_g)
+            hs += g
+        return torch.cat(outs, dim=2)
+
+    cache = stream_mod.StreamStatsCache()
+    sig = stream_mod.stats_signature(t, 0, t, str(dev), cond_tag="[0]")
+    cache.sync(sig, 0.85)
+    c1 = {"passes": 0}
+    o1 = _run_groups((4, 4), cache, c1)
+    assert c1["passes"] == 4, f"cold hc=2 must run 2 groups x 2 passes = 4, got {c1['passes']}"
+
+    # Step 2 dynamically switches to hc=4 (groups of 2 heads each)
+    cache.sync(sig, 0.20)
+    c2 = {"passes": 0}
+    o2 = _run_groups((2, 2, 2, 2), cache, c2)
+    assert c2["passes"] == 4, (
+        f"warm hc=4 after hc=2 MUST run 4 groups x 1 pass = 4 (0 bootstrap!), got {c2['passes']}"
+    )
+    cos = _cos(o1, o2)
+    print(f"\n[Track A2] hc 2->4 warm step: passes={c2['passes']} cos={cos:.7f}")
+    assert cos >= 0.9995, f"hc-switch warm output diverged: cos={cos:.7f}"
+    del o1, o2, x
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_peak_memory_drops_at_least_35_percent():
     """Q/K/V never materialise: measured `max_memory_allocated` must fall >= 35%."""
     _require_cuda()
@@ -758,6 +1004,11 @@ if __name__ == "__main__":
 
     _run(test_probe_sol_chunked_support)
     _run(test_stats_cache_lifecycle)
+    _run(test_stats_cache_head_slice_survives_hc_change)
+    _run_cuda(test_dense_blocks_only_disables_streaming_for_those_blocks)
+    _run_cuda(test_staged_sageattn_releases_qk_before_v_projection)
+    _run_cuda(test_15s_1080p_8gb_avoids_uneven_hc10_and_caps_mlp_tc)
+    _run(test_sm89_int8_token_chunk_auto_cap)
     _run(test_gather_rope_rows_t1_and_6d_safe)
     _run(test_row_perm_is_identity_outside_video_span)
     _run(test_a2_gating_helpers)
@@ -768,6 +1019,7 @@ if __name__ == "__main__":
     _run_cuda(test_phase0_identity_perm_and_ragged_tail)
     _run_cuda(test_streaming_is_no_worse_than_stock_against_dense)
     _run_cuda(test_second_step_is_single_pass)
+    _run_cuda(test_second_step_survives_hc_change_cuda)
     _run_cuda(test_peak_memory_drops_at_least_35_percent)
     _run_cuda(test_block_forward_streaming_matches_stock)
     print(f"\nALL TRACK A2 TESTS PASSED in {time.time() - t0:.1f}s")

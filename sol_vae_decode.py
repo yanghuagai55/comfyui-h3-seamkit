@@ -16,6 +16,7 @@ zero edits to ComfyUI core.
 
 from __future__ import annotations
 
+import gc
 import time
 from dataclasses import dataclass
 
@@ -30,7 +31,13 @@ _SOL_BLOCK_LATENTS = 5
 _SOL_FRAMES_PER_BLOCK = 17
 _SOL_PATCH_T = 4
 _SOL_FRAMES_TO_TRIM = 3
-DEFAULT_MAX_SOL_TOKENS = 630_000
+# 420k tokens keeps 544p/720p/5s-1080p single-shot while auto-chunking 10s+ 1080p (587k tok, 7.26 GiB FP16).
+DEFAULT_MAX_SOL_TOKENS = 420_000
+# Safe fraction of total GPU VRAM for Sol-H3-VAE decode estimate (8 GiB -> 6.08 GiB; 12 GiB -> 9.12 GiB).
+_SOL_VAE_VRAM_BUDGET_RATIO = 0.76
+_SOL_DEFAULT_DIM = 2048
+_SOL_DEFAULT_RING = 2
+_SOL_DEFAULT_NUM_GLOBAL = 5
 
 
 @dataclass(frozen=True)
@@ -162,6 +169,87 @@ def plan_sol_vae_chunks(
     return chunks
 
 
+def estimate_sol_vae_decode_bytes(
+    t_lat: int,
+    h_lat: int,
+    w_lat: int,
+    *,
+    block_size: int = _SOL_BLOCK_LATENTS,
+    num_global: int = _SOL_DEFAULT_NUM_GLOBAL,
+    ring: int = _SOL_DEFAULT_RING,
+    dim: int = _SOL_DEFAULT_DIM,
+    dtype_bytes: int = 2,
+) -> int:
+    """Exact mirror of ComfyUI `comfy/sd.py:estimate_decode_memory_noncausal` for Sol-H3-VAE."""
+    t_eff = int(block_size) if int(t_lat) == 1 else max(1, int(t_lat))
+    hw = max(1, int(h_lat)) * max(1, int(w_lat))
+    tokens = t_eff * hw
+    block = min(t_eff, int(block_size)) * hw + int(num_global)
+    return int((tokens + block * (int(ring) * 4 + 20)) * int(dim) * int(dtype_bytes) * 1.1)
+
+
+def _solve_vram_safe_chunk_latents(
+    t_lat: int,
+    h_lat: int,
+    w_lat: int,
+    *,
+    vram_budget_bytes: int,
+    overlap_blocks: int = 3,
+    block_size: int = _SOL_BLOCK_LATENTS,
+    estimate_fn=None,
+) -> int:
+    """Return a 5-latent-aligned `max_chunk_latents` fitting `vram_budget_bytes` (0 = single-shot ok)."""
+    if int(vram_budget_bytes) <= 0:
+        return 0
+    est = estimate_fn if estimate_fn is not None else estimate_sol_vae_decode_bytes
+    full_bytes = int(est(int(t_lat), int(h_lat), int(w_lat)))
+    if full_bytes <= int(vram_budget_bytes):
+        return 0
+
+    min_blocks = max(1, int(overlap_blocks)) + 2
+    max_possible_blocks = max(min_blocks, (int(t_lat) + int(block_size) - 1) // int(block_size) - 1)
+    best_blocks = min_blocks
+    for nb in range(max_possible_blocks, min_blocks - 1, -1):
+        if int(est(nb * int(block_size), int(h_lat), int(w_lat))) <= int(vram_budget_bytes):
+            best_blocks = nb
+            break
+    return best_blocks * int(block_size)
+
+
+def _prepare_vram_for_sol_vae(video_vae, mm) -> None:
+    """Evict stale DiT/TE models (including DynamicVRAM pinned buffers) before Sol-H3-VAE decode.
+
+    ComfyUI's `load_models_gpu` uses `for_dynamic=True` whenever loading a dynamic VAE, which
+    intentionally skips unloading other dynamic models (e.g. 20B DiT holding ~12.4 GiB pinned
+    RAM). Calling `free_memory(..., for_dynamic=False)` while keeping `video_vae.patcher` if
+    already resident reclaims both VRAM and pinned host RAM before Sol-H3-VAE stages 3.4 GiB.
+    """
+    if mm is None:
+        return
+    vae_patcher = getattr(video_vae, "patcher", None)
+    vae_dev = getattr(video_vae, "device", None)
+    try:
+        keep = [
+            m
+            for m in getattr(mm, "current_loaded_models", ())
+            if vae_patcher is not None and getattr(m, "model", None) is vae_patcher
+        ]
+        if vae_dev is not None and hasattr(mm, "free_memory"):
+            unloaded = mm.free_memory(1e30, vae_dev, keep_loaded=keep, for_dynamic=False)
+            if unloaded:
+                print(
+                    f"[SeamKit] Sol-H3-VAE 解码前清理残留模型: 卸载 {len(unloaded)} 个非 VAE 模型并释放显存/pinned 缓存",
+                    flush=True,
+                )
+        elif hasattr(mm, "unload_all_models"):
+            mm.unload_all_models()
+    except Exception:
+        pass
+    gc.collect()
+    if hasattr(mm, "soft_empty_cache"):
+        mm.soft_empty_cache()
+
+
 def decode_video_sol_safe(
     video_vae,
     video_latent: torch.Tensor,
@@ -170,6 +258,7 @@ def decode_video_sol_safe(
     max_chunk_latents: int = 0,
     overlap_blocks: int = 3,
     soft_empty_cache_fn=None,
+    vram_budget_bytes: int | None = None,
 ) -> torch.Tensor:
     """Decode `[B, 24, T, H, W]` video latent safely, chunking `Sol-H3-VAE` when over budget.
 
@@ -189,12 +278,60 @@ def decode_video_sol_safe(
         return images
 
     _, _, t_lat, h_lat, w_lat = (int(x) for x in video_latent.shape)
+    eff_max_chunk_latents = int(max_chunk_latents)
+
+    # Auto VRAM guard when `max_chunk_latents == 0`: protects 8GB GPUs even if a saved workflow
+    # still carries the legacy `max_sol_tokens = 630,000` widget value (10s 1080p = 7.26 GiB FP16).
+    if eff_max_chunk_latents <= 0:
+        budget = vram_budget_bytes
+        if budget is None:
+            vae_dev = getattr(video_vae, "device", None)
+            if vae_dev is not None and getattr(vae_dev, "type", None) == "cuda":
+                try:
+                    total_vram = int(torch.cuda.get_device_properties(vae_dev).total_memory)
+                    budget = int(total_vram * _SOL_VAE_VRAM_BUDGET_RATIO)
+                except Exception:
+                    budget = 0
+            else:
+                budget = 0
+        if budget and budget > 0:
+            vae_dtype = getattr(video_vae, "vae_dtype", torch.float16)
+            mem_fn = getattr(video_vae, "memory_used_decode", None)
+            if callable(mem_fn):
+                est_fn = lambda tt, hh, ww: int(mem_fn((1, 24, tt, hh, ww), vae_dtype))
+            else:
+                dec = getattr(fsm, "decoder", None)
+                d_dim = int(getattr(dec, "dim", _SOL_DEFAULT_DIM))
+                d_ring = int(getattr(dec, "ring", _SOL_DEFAULT_RING))
+                d_glob = int(getattr(dec, "num_global", _SOL_DEFAULT_NUM_GLOBAL))
+                d_blk = int(getattr(dec, "block", _SOL_BLOCK_LATENTS))
+                d_bytes = 4 if vae_dtype == torch.float32 else 2
+                est_fn = lambda tt, hh, ww: estimate_sol_vae_decode_bytes(
+                    tt, hh, ww, block_size=d_blk, num_global=d_glob, ring=d_ring, dim=d_dim, dtype_bytes=d_bytes
+                )
+            vram_cap_lat = _solve_vram_safe_chunk_latents(
+                t_lat, h_lat, w_lat,
+                vram_budget_bytes=int(budget),
+                overlap_blocks=overlap_blocks,
+                estimate_fn=est_fn,
+            )
+            if vram_cap_lat > 0:
+                # Respect whichever is tighter between user's `max_sol_tokens` and GPU VRAM budget.
+                tok_chunks = plan_sol_vae_chunks(
+                    t_lat, h_lat, w_lat, max_tokens=max_sol_tokens, max_chunk_latents=0, overlap_blocks=overlap_blocks
+                )
+                if len(tok_chunks) > 1:
+                    tok_cap_lat = max(ch.t1 - ch.t0 for ch in tok_chunks)
+                    eff_max_chunk_latents = min(vram_cap_lat, tok_cap_lat)
+                else:
+                    eff_max_chunk_latents = vram_cap_lat
+
     chunks = plan_sol_vae_chunks(
         t_lat,
         h_lat,
         w_lat,
         max_tokens=max_sol_tokens,
-        max_chunk_latents=max_chunk_latents,
+        max_chunk_latents=eff_max_chunk_latents,
         overlap_blocks=overlap_blocks,
     )
     if len(chunks) == 1:
@@ -276,9 +413,8 @@ class MiniMaxH3SafeAVDecode(io.ComfyNode):
             category=CATEGORY,
             description=(
                 "MiniMax H3 音视频安全解码器（兼容原版 INT8 VAE 与 Sol-H3-VAE FP16）：\n"
-                "• 10s 1080p 及以下直接原速单遍解码（零额外开销）；\n"
-                "• 15s/20s 1080p 使用 Sol-H3-VAE 时自动按 5-latent 块网格分 2~3 段解码，"
-                "在重叠中段保护块平滑过渡，8GB 显卡彻底告别 Sol-VAE OOM 崩溃。"
+                "• 解码前自动卸载残留 20B DiT/TE 与 pinned 缓存（修复 DynamicVRAM 0 models unloaded 导致的 200s+ 换页）；\n"
+                "• 544p/720p 与 12GB+ 显卡保持原速单遍解码；8GB 显卡在 10s/15s 1080p 自动按 5-latent 块分段安全解码（单段 ≤6.0 GiB），彻底告别 WDDM 换页与 OOM。"
             ),
             inputs=[
                 io.Vae.Input("video_vae"),
@@ -291,7 +427,7 @@ class MiniMaxH3SafeAVDecode(io.ComfyNode):
                     max=2_000_000,
                     step=10_000,
                     advanced=True,
-                    tooltip="Sol-H3-VAE 单遍解码最大 token 阈值（默认 630,000：10s 1080p 单遍直出，15s 1080p 自动分 2 段安全解码）。",
+                    tooltip="Sol-H3-VAE 单遍解码最大 token 阈值（默认 420,000；8GB 显卡在 max_chunk_latents=0 时还会叠加 76% 显存预算保护，10s 1080p 自动分 3 段安全解码）。",
                 ),
                 io.Int.Input(
                     "max_chunk_latents",
@@ -338,6 +474,7 @@ class MiniMaxH3SafeAVDecode(io.ComfyNode):
             raise RuntimeError("upstream comfyui-minimax-h3-audio-T8 core.nested_av_parts not found")
 
         video, audio = core_mod.nested_av_parts(av_latent)
+        _prepare_vram_for_sol_vae(video_vae, mm)
         images = decode_video_sol_safe(
             video_vae,
             video,

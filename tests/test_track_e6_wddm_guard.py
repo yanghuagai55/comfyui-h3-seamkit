@@ -148,6 +148,78 @@ def test_preflight_respects_explicit_out_proj_mode():
     assert res.forced_streaming is False
 
 
+def test_chunked_forward_applies_and_restores_wddm_guard():
+    if os.name != "nt" or not torch.cuda.is_available():
+        pytest.skip("needs Windows CUDA")
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from test_track_a1_sol_schedule import cs
+
+    qkv = SimpleNamespace(weight=torch.empty(1, 1, device="cuda"), bias=None)
+    out = SimpleNamespace(weight=None)
+    block = SimpleNamespace(
+        attn=SimpleNamespace(qkv_proj=qkv, out_proj=out, heads=56, head_dim=128),
+        mlp=SimpleNamespace(fc1=SimpleNamespace(out_features=28672), fc2=object()),
+        adaln_proj=lambda _: (None,) * 6,
+    )
+    block.attn.forward = SimpleNamespace(_is_chunked_sage_attn=True)
+    model = SimpleNamespace(blocks=[block])
+    block_forward = cs._make_chunked_block_forward(0, "exact", 16384, enable_ext_accel=True)
+    guard_key = "_chunked_sage_wddm_guard"
+    previous = object()
+    options = {guard_key: previous}
+    seen = []
+
+    def original(model, h, t_emb, segments, layout, transformer_options):
+        seen.append(transformer_options.get(guard_key))
+        for index in (0, 7, 25):
+            transformer_options["block_index"] = index
+            h = block_forward(model.blocks[0], h, t_emb, segments, None, transformer_options)
+        return h
+
+    run = cs._make_chunked_run_blocks(original, None, enable_ext_accel=True, out_proj_mode="exact")
+    h = torch.empty((guard.HIGH_RES_SEQ, 32), device="cuda", dtype=torch.bfloat16)
+    wddm = cs._seamkit_wddm
+    with (
+        patch.dict(os.environ, {"H3_SEAMKIT_PATCH": "1", "H3_SEAMKIT_AUTO_HC_BUMP": "0"}),
+        patch.object(wddm, "release_memory") as release,
+        patch.object(wddm, "system_ram_status", return_value=_FakeRam(3.0)),
+        patch.object(wddm.WddmSentinel, "_power_w", return_value=None),
+        patch.object(cs, "_run_chunked_attention_dense") as attention,
+        patch.object(cs, "_run_chunked_mlp_inplace"),
+    ):
+        assert run(model, h, None, [], None, options) is h
+        release.assert_called_once_with(h.device)
+        preflight, sentinel = seen[-1]
+        assert preflight.forced_streaming and preflight.out_proj_mode == "streaming"
+        assert preflight.head_chunks == 0
+        assert sentinel.status()["samples"] == 2 and sentinel.last["block"] == 25
+        assert attention.call_count == 3
+        assert all(call.args[-1] == "streaming" and call.args[-3] > 1 for call in attention.call_args_list)
+        assert options[guard_key] is previous
+
+        release.reset_mock()
+        attention.reset_mock()
+        run(model, h[:-1], None, [], None, options)
+        with patch.dict(os.environ, {"H3_SEAMKIT_PATCH": "0"}):
+            run(model, h, None, [], None, options)
+        assert seen[1:] == [None, None]
+        release.assert_not_called()
+        assert attention.call_count == 6
+        assert all(call.args[-1] == "exact" for call in attention.call_args_list)
+        assert options[guard_key] is previous
+
+        attention.side_effect = RuntimeError("block failed")
+        try:
+            run(model, h, None, [], None, options)
+        except RuntimeError as exc:
+            assert str(exc) == "block failed"
+        else:
+            raise AssertionError("expected the block failure")
+        assert options[guard_key] is previous
+
+
 # ---------------------------------------------------------------------------
 # 3. WDDM sentinel
 # ---------------------------------------------------------------------------
@@ -236,6 +308,7 @@ if __name__ == "__main__":
         test_preflight_low_ram_forces_streaming_only,
         test_preflight_low_ram_with_opt_in_bump,
         test_preflight_respects_explicit_out_proj_mode,
+        test_chunked_forward_applies_and_restores_wddm_guard,
         test_wddm_sentinel_samples_only_on_configured_blocks,
         test_wddm_sentinel_warns_on_tight_limit,
         test_wddm_sentinel_disabled_is_inert,

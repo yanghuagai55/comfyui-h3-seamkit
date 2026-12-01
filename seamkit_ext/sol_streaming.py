@@ -45,6 +45,7 @@ __all__ = [
     "DEFAULT_CHUNK_TOKENS",
     "MIN_STREAMING_TOKENS",
     "ChunkedSupport",
+    "HeadSliceKey",
     "StreamStatsCache",
     "probe_sol_chunked_support",
     "run_morton_chunked_sol_attn",
@@ -200,12 +201,29 @@ def stats_signature(
     return (int(t), int(va), int(vb), dev, str(cond_tag or ""))
 
 
+@dataclass(frozen=True)
+class HeadSliceKey:
+    """Head-group-agnostic cache key `(block_idx, head_start, head_count)`.
+
+    `StreamStatsCache` stores one per-block `[H, 128]` `(kmean, vscale)` buffer and slices
+    `[head_start : head_start + head_count]` on lookup. If `head_chunks` changes between
+    steps (e.g. `hc=3 [20,20,16]` on Step 2 -> `hc=4 [14,14,14,14]` on Step 3), every head
+    range STILL hits warm stats in 1 producer pass with zero bootstrap thrashing.
+    """
+
+    block_idx: int
+    head_start: int
+    head_count: int
+
+
 class StreamStatsCache:
-    """Multi-slot per `(block, group)` `(kmean, vscale)` cache carried across denoise steps.
+    """Multi-slot per-block `(kmean, vscale)` cache carried across denoise steps.
 
     Keeps up to `max_slots` (default 4) independent layout/CFG slots (e.g. `cond` Ref2VA
     and `uncond` T2VA alternate cleanly every step with 100% warm hits from step 2 onward!).
-    Each slot holds `[h, 128] fp32` pairs (~2.8 MB per slot for 50 blocks x 4 groups) and
+    Supports both flat keys `(block, c0, h)` and head-sliceable :class:`HeadSliceKey` keys
+    so dynamic `head_chunks` changes across steps never invalidate cached per-head stats.
+    Each slot holds `[H, 128] fp32` pairs (~2.8 MB per slot for 50 blocks x 56 heads) and
     is cleared independently when THAT slot's `sigma` moves upward (new pass / restart).
     """
 
@@ -213,7 +231,7 @@ class StreamStatsCache:
 
     def __init__(self, max_slots: int = 4) -> None:
         self._max_slots = max(1, int(max_slots))
-        # Ordered insertion/LRU map: signature -> {"last_sigma": float | None, "data": dict}
+        # Ordered insertion/LRU map: signature -> {"last_sigma": float | None, "data": dict, "heads": dict}
         self._slots: dict[tuple | None, dict] = {}
         self._active_sig: tuple | None = None
         self.hits = 0
@@ -223,7 +241,7 @@ class StreamStatsCache:
     def _active_slot(self) -> dict:
         slot = self._slots.get(self._active_sig)
         if slot is None:
-            slot = {"last_sigma": None, "data": {}}
+            slot = {"last_sigma": None, "data": {}, "heads": {}}
             self._slots[self._active_sig] = slot
         return slot
 
@@ -235,7 +253,7 @@ class StreamStatsCache:
             reset = float(sigma) > float(slot["last_sigma"]) + 1e-3
 
         if reset:
-            slot = {"last_sigma": None, "data": {}}
+            slot = {"last_sigma": None, "data": {}, "heads": {}}
             self._slots.pop(signature, None)
             self._slots[signature] = slot
             while len(self._slots) > self._max_slots:
@@ -256,6 +274,22 @@ class StreamStatsCache:
 
     def get(self, key) -> tuple[torch.Tensor, torch.Tensor] | None:
         slot = self._slots.get(self._active_sig)
+        if isinstance(key, HeadSliceKey):
+            entry = slot["heads"].get(int(key.block_idx)) if slot is not None else None
+            hs = int(key.head_start)
+            he = hs + int(key.head_count)
+            if (
+                entry is not None
+                and hs >= 0
+                and he > hs
+                and he <= len(entry["valid"])
+                and all(entry["valid"][hs:he])
+            ):
+                self.hits += 1
+                return (entry["km"][hs:he].clone(), entry["vsc"][hs:he].clone())
+            self.misses += 1
+            return None
+
         hit = slot["data"].get(key) if slot is not None else None
         if hit is None:
             self.misses += 1
@@ -264,6 +298,43 @@ class StreamStatsCache:
         return hit
 
     def put(self, key, kmean: torch.Tensor, vscale: torch.Tensor) -> None:
+        if kmean is None or vscale is None:
+            return
+        if isinstance(key, HeadSliceKey):
+            slot = self._active_slot()
+            bidx = int(key.block_idx)
+            hs = int(key.head_start)
+            g = int(kmean.shape[0])
+            d = int(kmean.shape[1])
+            he = hs + g
+            entry = slot["heads"].get(bidx)
+            if (
+                entry is None
+                or entry["km"].shape[1] != d
+                or entry["km"].device != kmean.device
+                or entry["km"].dtype != kmean.dtype
+                or entry["vsc"].dtype != vscale.dtype
+            ):
+                km_buf = torch.empty((he, d), dtype=kmean.dtype, device=kmean.device)
+                vsc_buf = torch.empty((he, d), dtype=vscale.dtype, device=vscale.device)
+                valid = [False] * he
+                entry = {"km": km_buf, "vsc": vsc_buf, "valid": valid}
+                slot["heads"][bidx] = entry
+            elif he > entry["km"].shape[0]:
+                old_h = int(entry["km"].shape[0])
+                km_new = torch.empty((he, d), dtype=kmean.dtype, device=kmean.device)
+                vsc_new = torch.empty((he, d), dtype=vscale.dtype, device=vscale.device)
+                km_new[:old_h].copy_(entry["km"])
+                vsc_new[:old_h].copy_(entry["vsc"])
+                entry["km"] = km_new
+                entry["vsc"] = vsc_new
+                entry["valid"].extend([False] * (he - old_h))
+            entry["km"][hs:he].copy_(kmean)
+            entry["vsc"][hs:he].copy_(vscale)
+            for hi in range(hs, he):
+                entry["valid"][hi] = True
+            return
+
         self._active_slot()["data"][key] = (kmean, vscale)
 
     def clear(self) -> None:
@@ -272,7 +343,7 @@ class StreamStatsCache:
 
     def __len__(self) -> int:
         slot = self._slots.get(self._active_sig)
-        return len(slot["data"]) if slot is not None else 0
+        return (len(slot["data"]) + len(slot["heads"])) if slot is not None else 0
 
 
 # ---------------------------------------------------------------------------

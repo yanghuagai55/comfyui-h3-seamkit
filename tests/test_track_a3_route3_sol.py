@@ -490,50 +490,113 @@ def _load_chunked_sage():
     return cs
 
 
-def test_a3_context_arms_sink_bias_and_disables_streaming():
+def test_a3_context_keeps_prefix_sinks_and_disables_streaming():
     cs = _load_chunked_sage()
-    case = make_case(T=20, fg_frac=0.30)
-    mp = case["mp"]
-    layout = bridge.route3_layout_view(torch.zeros(mp.total, 6), va=0, s_kept=mp.total)
-    topts = {"route3": {"plan": case["plan"], "n_full": int(case["plan"].n_full),
-                        "latent_t": 20, "gh": 8, "gw": 8}}
-    sol_ctx = {"sink_blocks": [0, 0], "sink_q": [0, 0], "streaming": True,
-               "shift_rel_fwd": ("stale",), "shift_rel_inv": ("stale",)}
+    n_full, seq_len = 141, 256
+    beta0 = math.log(3.0)
+    layout = bridge.route3_layout_view(torch.zeros(seq_len, 3), va=114, s_kept=seq_len, audio_span=(72, 114))
+    ctx = {"sink_blocks": (0, 2), "sink_q": (1, 2), "streaming": True}
+    route3 = {"key_bias_mode": "exact_only", "eff_beta": beta0, "n_full": n_full}
 
-    with _env_patch(H3_SEAMKIT_ROUTE3_MIN_TOKENS=0):
-        got = cs._apply_a3_context(dict(sol_ctx), {"route3_bg_stride": 3},
-                                   topts, layout, mp.total, 0.352)
-    # A3 is DISABLED in `chunked_sage` (measured 0.45-0.68x on a 4060), so the wiring must
-    # refuse to arm instead of silently making Pass-2 slower.
-    assert "key_bias" not in got or got["key_bias"] is None, "A3 must stay disarmed"
-    assert got["sink_blocks"] == [0, 0], "sinks must not be overridden while A3 is off"
-    print("    refused to arm (A3 disabled): sink=%s" % (tuple(got["sink_blocks"]),))
+    exact = dict(ctx)
+    cs._apply_a3_context(exact, {"route3": route3}, layout, seq_len)
+    assert exact["sink_blocks"] == ctx["sink_blocks"] and exact["sink_q"] == ctx["sink_q"]
+    assert exact["streaming"] is False
+    torch.testing.assert_close(exact["key_bias"][:n_full], torch.zeros(n_full))
+    torch.testing.assert_close(exact["key_bias"][n_full:], torch.full((seq_len - n_full,), beta0))
+
+    off = dict(ctx)
+    cs._apply_a3_context(off, {"route3": dict(route3, key_bias_mode="off")}, layout, seq_len)
+    assert off["streaming"] is False and "key_bias" not in off
+    assert off["sink_blocks"] == ctx["sink_blocks"] and off["sink_q"] == ctx["sink_q"]
+    inactive = dict(ctx)
+    cs._apply_a3_context(inactive, {"route3": {"n_full": n_full}}, layout, seq_len)
+    assert inactive == ctx
 
 
-def test_a3_context_stays_inert_when_gated():
+def test_splitstream_forward_reaches_chunked_sol_attn():
     cs = _load_chunked_sage()
-    case = make_case(T=20, fg_frac=0.30)
-    mp = case["mp"]
-    layout = bridge.route3_layout_view(torch.zeros(mp.total, 6), va=0, s_kept=mp.total)
-    topts = {"route3": {"plan": case["plan"], "n_full": int(case["plan"].n_full),
-                        "latent_t": 20, "gh": 8, "gw": 8}}
+    if not torch.cuda.is_available() or not cs._sol_attn_available or not msa.probe_mass_support()["available"]:
+        pytest.skip("needs CUDA Sol-Attn with key_bias")
+    from unittest.mock import patch
 
-    def armed(sol_cfg, sigma):
-        ctx = {"sink_blocks": [7, 9], "sink_q": [3, 4], "streaming": True}
-        with _env_patch(H3_SEAMKIT_ROUTE3_MIN_TOKENS=0):
-            out = cs._apply_a3_context(dict(ctx), sol_cfg, topts, layout, mp.total, sigma)
-        return "key_bias" in out and out["key_bias"] is not None, out
+    from comfy.ldm.minimax.model import MiniMaxH3Model
+    from comfy.model_patcher import ModelPatcher
+    from importlib import import_module
 
-    assert not armed({"route3_bg_stride": 1}, 0.352)[0], "stride=1 must be inert"
-    assert not armed({"route3_bg_stride": 3}, 0.871)[0], "high sigma must be inert"
-    # A3 现处于禁用状态（4060 实测 0.45-0.68×），任何 sigma 都不许 arm
-    assert not armed({"route3_bg_stride": 3, "route3_max_sigma": 2.0}, 0.10)[0], \
-        "A3 is disabled in chunked_sage and must refuse to arm at any sigma"
-    # 没有 route3 plan 时必须原样返回（上游没挂 Route3 Apply 的情形）
-    ctx = {"sink_blocks": [7, 9], "sink_q": [3, 4], "streaming": True}
-    with _env_patch(H3_SEAMKIT_ROUTE3_MIN_TOKENS=0):
-        same = cs._apply_a3_context(dict(ctx), {"route3_bg_stride": 3}, {}, layout, 100, 0.3)
-    assert same["sink_blocks"] == [7, 9] and "key_bias" not in same
+    engine = import_module(cs.__package__ + ".route3.engine")
+    route3_patch = import_module(cs.__package__ + ".route3.patch")
+    dev, dtype = torch.device("cuda"), torch.bfloat16
+    torch.manual_seed(42)
+    model = MiniMaxH3Model(
+        hidden_size=256, num_layers=1, token_refiner_num_layers=1,
+        num_attention_heads=2, attention_head_dim=128, ffn_hidden_size=512,
+        text_dim=64, timestep_input_dim=256, time_embed_hidden_size=256,
+        time_embed_dim=128, dtype=dtype, device=dev, operations=cs.comfy.ops.manual_cast,
+    ).eval().requires_grad_(False)
+    box = torch.nn.Module()
+    box.diffusion_model = model
+    patcher = ModelPatcher(box, dev, torch.device("cpu"))
+    mask = torch.zeros(10, 4, 4, dtype=torch.bool)
+    mask[:, :2, :2] = True
+    mask = mask.reshape(10, -1)
+    with torch.inference_mode(), _env_patch(H3_SEAMKIT_ROUTE3_MIN_TOKENS=0):
+        for name, param in model.named_parameters():
+            if "norm" in name and param.ndim == 1:
+                param.fill_(1.0)
+            else:
+                param.normal_(0, 0.05)
+        chunked = cs.MiniMaxH3ChunkedSageAttentionPatch.execute(
+            patcher, head_chunks=1, out_proj_mode="streaming", chunk_io_layers=False,
+            attention_mode="sol_attn_sparse", sol_min_tokens=1, sol_token_aug=0,
+            rope_hf_scale=1.20, seamkit_accel_profile="safe", route3_bg_stride=3,
+        )[0]
+        st = route3_patch.Route3State()
+        combined = route3_patch.install(
+            chunked, s_bg=3, fg_mask_fn=lambda *_: mask, state=st, strict_malloc=False,
+        )
+        combined.patch_model(load_weights=False)
+        video = torch.randn(1, 24, 10, 8, 8, device=dev, dtype=dtype)
+        audio = torch.randn(1, 32, 2, 19, device=dev, dtype=dtype)
+        text = torch.randn(1, 72, 64, device=dev, dtype=dtype)
+        ts = torch.tensor([540.0], device=dev)
+        seen = []
+        real_sol = cs._ck.sol_attn
+
+        def capture(q, k, v, **kwargs):
+            assert getattr(model.blocks[0].attn.forward, "_is_chunked_sage_attn", False)
+            seen.append((q.shape[1], kwargs))
+            return real_sol(q, k, v, **kwargs)
+
+        with patch.object(cs._ck, "sol_attn", side_effect=capture), \
+             patch.object(cs, "_build_split_band_rope_scale", wraps=cs._build_split_band_rope_scale) as rope, \
+             patch.object(engine, "beta_attention", side_effect=AssertionError("legacy beta override")):
+            out, plan, _ = engine.splitstream_forward(
+                model, [video, audio], ts, text, fg_mask=mask, return_plan=True, full_velocity=True,
+            )
+            assert rope.called
+            full = plan.prefix_end + plan.video_rows
+            assert plan.beta0 > 0 and 0 < seen[0][0] < full
+            kept, options = seen[0]
+            assert options["tail"] and options["sink_blocks"] == [0, 2] and options["sink_q"] == [1, 2]
+            expected = torch.zeros(kept, device=dev)
+            expected[plan.n_full:] = plan.beta0
+            torch.testing.assert_close(options["key_bias"], expected)
+            assert all(torch.isfinite(o).all() for o in out)
+            assert [o.shape for o in out] == [video.shape, audio.shape]
+
+            config = model._run_blocks._chunked_sage_route3_config
+            with patch.dict(config, key_bias_mode="off"):
+                engine.splitstream_forward(model, [video, audio], ts, text, fg_mask=mask, full_velocity=True)
+            assert seen[-1][0] == kept and seen[-1][1]["key_bias"] is None
+            assert seen[-1][1]["sink_blocks"] == options["sink_blocks"]
+            assert seen[-1][1]["sink_q"] == options["sink_q"]
+
+            model([video, audio], torch.tensor([800.0], device=dev), text, {"sigmas": torch.tensor([0.80])})
+            assert st.passthrough == 1 and seen[-1][0] == full and seen[-1][1]["key_bias"] is None
+            count = len(seen)
+            model([video, audio], ts, text, {"route3_last_sigma": 0.54, "sigmas": torch.tensor([0.54])})
+            assert st.passthrough == 2 and len(seen) == count
 
 
 def test_attend_group_forwards_key_bias_to_sol_attn():
@@ -613,8 +676,8 @@ if __name__ == "__main__":
         test_layout_view_exposes_video_segment_and_disables_morton,
         test_speedup_model_meets_red_line,
         test_speedup_model_sensitivity,
-        test_a3_context_arms_sink_bias_and_disables_streaming,
-        test_a3_context_stays_inert_when_gated,
+        test_a3_context_keeps_prefix_sinks_and_disables_streaming,
+        test_splitstream_forward_reaches_chunked_sol_attn,
         test_attend_group_forwards_key_bias_to_sol_attn,
     ):
         _run(f)

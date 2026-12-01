@@ -978,7 +978,8 @@
         1.0,
         1.0,
         0,
-        "auto"
+        "auto",
+        "safe"
       ],
       "widgets_values_named": {
         "head_chunks": 0,
@@ -997,7 +998,8 @@
         "rope_hf_scale": 1.0,
         "attn_temp_scale": 1.0,
         "sol_low_sigma_tau": 0,
-        "lora_fast_mode": "auto"
+        "lora_fast_mode": "auto",
+        "seamkit_accel_profile": "safe"
       },
       "color": "#233",
       "bgcolor": "#355"
@@ -1279,7 +1281,8 @@
         1.2,
         1.0,
         0,
-        "auto"
+        "auto",
+        "safe"
       ],
       "widgets_values_named": {
         "head_chunks": 0,
@@ -1298,7 +1301,8 @@
         "rope_hf_scale": 1.2,
         "attn_temp_scale": 1.0,
         "sol_low_sigma_tau": 0,
-        "lora_fast_mode": "auto"
+        "lora_fast_mode": "auto",
+        "seamkit_accel_profile": "safe"
       },
       "color": "#233",
       "bgcolor": "#355"
