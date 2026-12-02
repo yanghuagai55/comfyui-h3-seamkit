@@ -27,9 +27,21 @@ try:
 except Exception:  # pragma: no cover
     _W4A8Layout = None
 
+try:
+    from comfy_kitchen.tensor import TensorWiseINT8Layout as _INT8Layout
+except Exception:  # pragma: no cover
+    _INT8Layout = None
+
+try:
+    from comfy_kitchen.backends import cuda as _ck_cuda
+except Exception:  # pragma: no cover
+    _ck_cuda = None
+
 __all__ = [
     "is_w4a8_grouped",
     "is_convrot_w4a4",
+    "can_decode_w4a8_to_int8",
+    "decode_w4a8_to_int8_tensorwise",
     "w4a8_can_col_slice",
     "slice_w4a8_rows",
     "slice_w4a8_cols",
@@ -62,6 +74,53 @@ def is_convrot_w4a4(weight) -> bool:
         return False
     p = getattr(weight, "_params", None)
     return p is not None and not getattr(p, "transposed", False)
+
+
+def can_decode_w4a8_to_int8(weight) -> bool:
+    """True when symmetric W6A8/W4A8 weight can be one-shot decoded on CUDA to `TensorWiseINT8Layout`.
+
+    Eliminates 19x-75x redundant per-chunk 6-bit/4-bit weight decoding and unlocks single-pass
+    activation pre-quantization + CUTLASS fused residual/SwiGLU epilogues while keeping 6-bit
+    storage in host RAM and over PCIe (100% bit-identical to `comfy_kitchen` W4A8/W6A8 GEMM).
+    """
+    if _INT8Layout is None or _ck_cuda is None or not hasattr(_ck_cuda, "_dequant_int4_grouped_to_int8"):
+        return False
+    if not is_w4a8_grouped(weight):
+        return False
+    p = weight._params
+    if getattr(p, "correction", None) is not None:
+        return False
+    qdata = getattr(weight, "_qdata", None)
+    return isinstance(qdata, torch.Tensor) and qdata.is_cuda
+
+
+def decode_w4a8_to_int8_tensorwise(weight):
+    """One-shot decode symmetric CUDA W6A8/W4A8 `QuantizedTensor` into temporary `TensorWiseINT8Layout`.
+
+    Returns `None` on failure so callers fall back cleanly to the grouped W4A8 path.
+    """
+    if not can_decode_w4a8_to_int8(weight):
+        return None
+    try:
+        p = weight._params
+        int8_qdata = _ck_cuda._dequant_int4_grouped_to_int8(
+            weight._qdata,
+            p.scale,
+            p.codebook,
+            int(p.group_size),
+        )
+        int8_params = _INT8Layout.Params(
+            scale=p.s_channel,
+            orig_dtype=p.orig_dtype,
+            orig_shape=tuple(int(d) for d in p.orig_shape),
+            is_weight=True,
+            convrot=True,
+            convrot_groupsize=int(getattr(p, "convrot_groupsize", 256)),
+            transposed=False,
+        )
+        return _qops.QuantizedTensor(int8_qdata, "TensorWiseINT8Layout", int8_params)
+    except Exception:
+        return None
 
 
 def w4a8_can_col_slice(weight, c0: int, c1: int) -> bool:

@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 __all__ = [
     "STEP_PROFILES",
+    "SELF_GOVERNING_PROFILES",
     "StepRule",
     "StepDecision",
     "normalize_step_profile",
@@ -38,10 +39,20 @@ STEP_PROFILES: tuple[str, ...] = (
     "early_fast_late_sharp",
     "high_dense_mid_fast_low_sharp",
     "singlepass_15_fast",
+    "singlepass_15_kernel_fast",
+    "singlepass_15_kernel_safe",
     "custom",
 )
 
+#: Presets whose rules explicitly declare dense vs sparse across the entire [0, 1] sigma
+#: range and therefore govern sparsity directly without being prematurely clipped by legacy
+#: `sol_max_sigma` / `sol_min_sigma` bounds.
+SELF_GOVERNING_PROFILES: frozenset[str] = frozenset(
+    ("singlepass_15_kernel_fast", "singlepass_15_kernel_safe")
+)
+
 _VALID_SCHEDULES = frozenset(("uniform", "u_shape_balanced", "u_shape_fast"))
+_VALID_SINK_Q_MODES = frozenset(("audio_only", "full", "off"))
 
 
 @dataclass(frozen=True)
@@ -59,6 +70,7 @@ class StepRule:
     layer_schedule: str | None = None    # "uniform" | "u_shape_balanced" | "u_shape_fast"
     extra_dense_spec: str = ""           # additional dense blocks spec (e.g. "48-49")
     a3_enabled: bool | None = None       # True / False / None (keep base)
+    sink_q_mode: str | None = None       # "audio_only" | "full" | "off" | None (keep base)
 
 
 @dataclass(frozen=True)
@@ -72,6 +84,8 @@ class StepDecision:
     extra_dense_spec: str = ""
     a3_enabled: bool | None = None
     rule_label: str = ""
+    sink_q_mode: str | None = None
+    explicit_sparse: bool = False
 
 
 _PRESET_RULES: dict[str, tuple[StepRule, ...]] = {
@@ -151,6 +165,110 @@ _PRESET_RULES: dict[str, tuple[StepRule, ...]] = {
             a3_enabled=False,
         ),
     ),
+    "singlepass_15_kernel_fast": (
+        # High-recall 3D-Morton single-pass 15-step kernel-accelerated preset (2C-稳健):
+        # Step 0 (σ>=0.996): 100% dense to lock global composition
+        StepRule(
+            sigma_ge=0.996,
+            mode="dense",
+            a3_enabled=False,
+        ),
+        # Step 1 (0.990<=σ<0.996): high-recall sparse + aug=128 + dense edge/tail blocks + audio-only sink_q
+        StepRule(
+            sigma_ge=0.990,
+            mode="sparse",
+            tau=0.75,
+            token_aug=128,
+            layer_schedule="uniform",
+            extra_dense_spec="0-1,48-49",
+            sink_q_mode="audio_only",
+        ),
+        # Steps 2-4 (0.960<=σ<0.990): tight U-shape balanced + audio-only sink_q
+        StepRule(
+            sigma_ge=0.960,
+            mode="sparse",
+            tau=1.15,
+            token_aug=64,
+            layer_schedule="u_shape_balanced",
+            sink_q_mode="audio_only",
+        ),
+        # Steps 5-11 (0.760<=σ<0.960): U-shape balanced (mid 30 layers auto aug=0, tau=1.60; edges aug=64)
+        StepRule(
+            sigma_ge=0.760,
+            mode="sparse",
+            tau=1.35,
+            token_aug=64,
+            layer_schedule="u_shape_balanced",
+            sink_q_mode="audio_only",
+        ),
+        # Steps 12-13 (0.550<=σ<0.760): uniform tight refinement + dense edge/tail
+        StepRule(
+            sigma_ge=0.550,
+            mode="sparse",
+            tau=1.05,
+            token_aug=64,
+            layer_schedule="uniform",
+            extra_dense_spec="0-1,48-49",
+            sink_q_mode="audio_only",
+        ),
+        # Step 14 (σ<0.550): high-recall sparse refinement replacing slow dense final step
+        StepRule(
+            sigma_ge=0.0,
+            mode="sparse",
+            tau=0.75,
+            token_aug=128,
+            layer_schedule="uniform",
+            extra_dense_spec="0-1,48-49",
+            sink_q_mode="audio_only",
+        ),
+    ),
+    "singlepass_15_kernel_safe": (
+        # Conservative 3D-Morton single-pass 15-step preset (2C-保守):
+        # Steps 0-1 (σ>=0.990): keep both opening composition steps 100% dense
+        StepRule(
+            sigma_ge=0.990,
+            mode="dense",
+            a3_enabled=False,
+        ),
+        # Steps 2-4 (0.960<=σ<0.990)
+        StepRule(
+            sigma_ge=0.960,
+            mode="sparse",
+            tau=1.15,
+            token_aug=64,
+            layer_schedule="u_shape_balanced",
+            sink_q_mode="audio_only",
+        ),
+        # Steps 5-11 (0.760<=σ<0.960)
+        StepRule(
+            sigma_ge=0.760,
+            mode="sparse",
+            tau=1.35,
+            token_aug=64,
+            layer_schedule="u_shape_balanced",
+            sink_q_mode="audio_only",
+        ),
+        # Steps 12-13 (0.550<=σ<0.760)
+        StepRule(
+            sigma_ge=0.550,
+            mode="sparse",
+            tau=1.05,
+            token_aug=64,
+            layer_schedule="uniform",
+            extra_dense_spec="0-1,48-49",
+            sink_q_mode="audio_only",
+        ),
+        # Step 14 (σ<0.550): replace only the final dense step with high-recall sparse
+        StepRule(
+            sigma_ge=0.0,
+            mode="sparse",
+            tau=0.75,
+            token_aug=128,
+            layer_schedule="uniform",
+            extra_dense_spec="0-1,48-49",
+            sink_q_mode="audio_only",
+        ),
+    ),
 }
 
 
@@ -186,6 +304,7 @@ def parse_step_rules(spec: str | None) -> tuple[StepRule, ...]:
         layer_schedule = None
         extra_dense_spec = ""
         a3_enabled = None
+        sink_q_mode = None
 
         for kv in body.split(","):
             tok = kv.strip()
@@ -240,6 +359,8 @@ def parse_step_rules(spec: str | None) -> tuple[StepRule, ...]:
                     a3_enabled = True
                 elif vl in ("0", "false", "off", "no"):
                     a3_enabled = False
+            elif kl in ("sink_q", "sink_q_mode") and vl in _VALID_SINK_Q_MODES:
+                sink_q_mode = vl
 
         rules.append(
             StepRule(
@@ -254,6 +375,7 @@ def parse_step_rules(spec: str | None) -> tuple[StepRule, ...]:
                 layer_schedule=layer_schedule,
                 extra_dense_spec=extra_dense_spec,
                 a3_enabled=a3_enabled,
+                sink_q_mode=sink_q_mode,
             )
         )
 
@@ -310,6 +432,7 @@ def resolve_step_decision(
         eff_aug = max(eff_aug, int(matched.min_token_aug))
 
     eff_sched = matched.layer_schedule if matched.layer_schedule is not None else str(base_schedule)
+    sink_tag = f",sink_q={matched.sink_q_mode}" if matched.sink_q_mode else ""
     return StepDecision(
         force_dense=False,
         tau=eff_tau,
@@ -317,5 +440,7 @@ def resolve_step_decision(
         layer_schedule=eff_sched,
         extra_dense_spec=matched.extra_dense_spec,
         a3_enabled=matched.a3_enabled,
-        rule_label=f"{prof}@sigma>={matched.sigma_ge:.2f}->tau={eff_tau:.2f},aug={eff_aug},{eff_sched}",
+        rule_label=f"{prof}@sigma>={matched.sigma_ge:.2f}->tau={eff_tau:.2f},aug={eff_aug},{eff_sched}{sink_tag}",
+        sink_q_mode=matched.sink_q_mode,
+        explicit_sparse=(matched.mode == "sparse"),
     )

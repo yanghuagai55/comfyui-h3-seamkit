@@ -35,7 +35,7 @@ __all__ = [
     "finish_prefetch_early",
 ]
 
-STEP_CACHE_MODES: tuple[str, ...] = ("off", "fbcache", "spectrum")
+STEP_CACHE_MODES: tuple[str, ...] = ("off", "fbcache", "spectrum", "teacache")
 
 
 def normalize_step_cache_mode(mode: str | None) -> str:
@@ -45,11 +45,11 @@ def normalize_step_cache_mode(mode: str | None) -> str:
 
 @dataclass(frozen=True)
 class StepCacheConfig:
-    mode: str = "off"               # "off" | "fbcache" | "spectrum"
-    threshold: float = 0.06         # Block-0 relative L1 residual threshold
+    mode: str = "off"               # "off" | "fbcache" | "spectrum" | "teacache"
+    threshold: float = 0.06         # Per-step (fbcache/spectrum) or cumulative drift budget (teacache)
     max_consecutive_hits: int = 2   # Hard cap on back-to-back skipped steps
-    start_percent: float = 0.15     # Keep first ~15% pure-noise steps full
-    end_percent: float = 0.88       # Keep final ~12% detail steps full
+    start_percent: float = 0.15     # Keep first ~15% pure-noise steps full (0.22 for teacache 15-step)
+    end_percent: float = 0.88       # Keep final ~12% detail steps full (0.80 for teacache 15-step)
     history_size: int = 4           # Max anchors for Chebyshev degree-2 forecast
     degree: int = 2                 # Chebyshev polynomial degree
     ridge: float = 0.01             # Ridge stabilization for polynomial solve
@@ -63,6 +63,8 @@ class StepCacheConfig:
 class _StreamState:
     last_sigma: float | None = None
     last_indicator: torch.Tensor | None = None
+    prev_step_indicator: torch.Tensor | None = None
+    accumulated_drift: float = 0.0
     history: list[tuple[float, torch.Tensor]] = field(default_factory=list)
     consecutive_hits: int = 0
     full_steps: int = 0
@@ -70,6 +72,8 @@ class _StreamState:
 
     def clear(self) -> None:
         self.last_indicator = None
+        self.prev_step_indicator = None
+        self.accumulated_drift = 0.0
         self.history.clear()
         self.consecutive_hits = 0
 
@@ -216,7 +220,7 @@ class H3StepCache:
         if sigma is not None:
             st.last_sigma = float(sigma)
         self._streams[key] = st
-        while len(self._streams) > 4:
+        while len(self._streams) > 2:
             self._streams.popitem(last=False)
         return st
 
@@ -226,7 +230,8 @@ class H3StepCache:
         budget_bytes = max(tensor_bytes, int(self.config.max_cache_mb) * 1024 * 1024)
         if self.config.mode == "fbcache":
             return 1
-        return max(1, min(int(self.config.history_size), budget_bytes // tensor_bytes))
+        cap = 3 if self.config.mode == "teacache" else int(self.config.history_size)
+        return max(1, min(cap, budget_bytes // tensor_bytes))
 
     def sample_indicator(
         self,
@@ -269,14 +274,23 @@ class H3StepCache:
         if not _in_step_window(sigma, sample_sigmas, self.config.start_percent, self.config.end_percent):
             return False, "window", float("inf")
 
-        score = self.relative_diff(indicator, st.last_indicator)
+        is_teacache = self.config.mode == "teacache"
+        if is_teacache:
+            ref_ind = st.prev_step_indicator if st.prev_step_indicator is not None else st.last_indicator
+            step_diff = self.relative_diff(indicator, ref_ind)
+            score = st.accumulated_drift + step_diff
+        else:
+            score = self.relative_diff(indicator, st.last_indicator)
         if not math.isfinite(score) or score >= float(self.config.threshold):
             return False, "miss", score
 
-        # Determine replay mode (spectrum if >=3 anchors & valid weights, else fbcache)
+        # Determine replay mode:
+        # - `teacache`: degree-1/2 Chebyshev ridge extrapolation as soon as >=2 anchors exist
+        # - `spectrum`: degree-2 Chebyshev ridge extrapolation when >=3 anchors exist
+        # - `fbcache`: latest deep residual reuse
         weights: list[float] | None = None
-        replay_kind = "fbcache"
-        if self.config.mode == "spectrum" and len(st.history) >= 3:
+        replay_kind = "teacache_reuse" if is_teacache else "fbcache"
+        if (is_teacache and len(st.history) >= 2) or (self.config.mode == "spectrum" and len(st.history) >= 3):
             weights = chebyshev_forecast_weights(
                 [s for s, _ in st.history],
                 float(sigma),
@@ -284,7 +298,7 @@ class H3StepCache:
                 ridge=self.config.ridge,
             )
             if weights is not None:
-                replay_kind = "spectrum"
+                replay_kind = "teacache_poly" if is_teacache else "spectrum"
 
         # Unpermute `h_after_b0` into canonical order first (if Morton was active)
         if active_morton is not None:
@@ -314,6 +328,9 @@ class H3StepCache:
                 h_after_b0[t0:t1].add_(acc.to(dtype=dt))
                 del acc
 
+        if is_teacache:
+            st.accumulated_drift = float(score)
+            st.prev_step_indicator = indicator
         st.consecutive_hits += 1
         st.hit_steps += 1
         return True, replay_kind, score
@@ -341,6 +358,8 @@ class H3StepCache:
             st = self._get_stream(stream_key, sigma)
         st.full_steps += 1
         st.consecutive_hits = 0
+        st.accumulated_drift = 0.0
+        st.prev_step_indicator = indicator
         if anchor_cpu is None or sigma is None:
             return
         # Compute `delta_tail = h_final_canonical - anchor_cpu` in CPU chunks (zero GPU overhead)

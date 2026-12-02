@@ -578,7 +578,7 @@ def test_splitstream_forward_reaches_chunked_sol_attn():
             full = plan.prefix_end + plan.video_rows
             assert plan.beta0 > 0 and 0 < seen[0][0] < full
             kept, options = seen[0]
-            assert options["tail"] and options["sink_blocks"] == [0, 2] and options["sink_q"] == [1, 2]
+            assert options["tail"] and options["sink_blocks"] == [0, 2] and options["sink_q"] == [0, 2]
             expected = torch.zeros(kept, device=dev)
             expected[plan.n_full:] = plan.beta0
             torch.testing.assert_close(options["key_bias"], expected)

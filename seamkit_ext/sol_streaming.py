@@ -414,6 +414,7 @@ def run_morton_chunked_sol_attn(
     stats_key=None,
     pass_counter: dict | None = None,
     rope_already_permuted: bool = False,
+    defer_inv_perm: bool = False,
 ) -> torch.Tensor:
     """Run one head group through `sol_attn_chunked` without materialising Q/K/V.
 
@@ -425,7 +426,9 @@ def run_morton_chunked_sol_attn(
     a block reuses one permuted rotation table across all `hc` head groups so `comfy_kitchen`'s
     single-entry `_ROPE_FAB_CACHE` hits on groups `1..hc-1`).
 
-    Returns the output **already inverse-permuted** back to base order.
+    Returns the output **already inverse-permuted** back to base order, unless
+    ``defer_inv_perm=True`` (in which case the caller fuses inverse permutation into
+    downstream `out_proj` ConvRot quantization).
     """
     import comfy_kitchen.backends.cuda as cuda_backend
 
@@ -483,6 +486,6 @@ def run_morton_chunked_sol_attn(
     if stats_cache is not None and stats_key is not None:
         stats_cache.put(stats_key, km_next, vsc_next)
 
-    if inv_perm is not None and int(vb) > int(va):
+    if not defer_inv_perm and inv_perm is not None and int(vb) > int(va):
         _permute_nhd_span_inplace(out, int(va), int(vb), inv_perm)
     return out
