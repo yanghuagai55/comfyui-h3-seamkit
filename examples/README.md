@@ -1,15 +1,15 @@
-# 示例工作流总览（v3.0）
+# 示例工作流总览（v3.1）
 
-本目录提供面向 8GB–24GB 显卡（RTX 4060 8GB 实测 0 OOM、WDDM 防溢出自动显存分块 + 四相 Shifted-Morton 零接缝）的 **v3.0 Sulphur-3 单采原生 1080p 工作流**、**v2.9 H3/`dasiwa` 单窗双采主力工作流**，以及早期多窗硬切归档示例。
+本目录提供面向 8GB–24GB 显卡（RTX 4060 Laptop 8GB 实测 0 OOM、SM89 自编译融合 CUDA 核 + 4 相位 3D Morton + WDDM 自动显存分块）的 **v3.1 Sulphur-3 单采原生 1080p 工作流**、**v2.9 H3/`dasiwa` 单窗双采主力工作流**，以及早期多窗硬切归档示例。
 
-## 零、v3.0 Sulphur-3 单采原生 1080p 工作流（8GB 显存 / 32GB 内存开箱即用）
+## 零、v3.1 Sulphur-3 单采原生 1080p 工作流（8GB 显存 / 32GB 内存开箱即用）
 
 | 文件 | 实测状态 | 模式与推荐底模 | 成片 | 推荐用途 |
 |---|---|---|---|---|
-| **[`workflow_sulphur3_singlepass_1080p_8gb.json`](workflow_sulphur3_singlepass_1080p_8gb.json)** | **✅ 已实机测试** | 单采 15 步 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`**（10s 推荐改 `0.98 MP` 跑 `1344×768`） | **★ v3.0 单采原生 1080p 主力可用版**（已移除冗余提示词增强器与外部节点依赖）：`shift=12` 四段无块缝步表（前 2 步+末步 100% dense，128px 块缝 `1.164×`）+ `rope_hf_scale=1.0` + `SafeCorrector` 默认 Bypass 关闭（`noCorr`，无需下载 Corrector；选中 `#202/#203` 按 `Ctrl+B` 一键开 `earlyCorr` 零 Commit 内存 `mmap_bf16_stream`）；`#201 attention_mode` 切 `dense_sage` 即得 `V1` 最佳画质同款参数 |
+| **[`workflow_sulphur3_singlepass_1080p_8gb.json`](workflow_sulphur3_singlepass_1080p_8gb.json)** | **✅ 已完成 5 组实机 A/B 验证** | 单采 15 步 · `Sulphur-3_ref2va_w6a8.safetensors` | **`1920×1088`**（日常提速可改 `1.3 MP` 跑 `1536×864`，5s ~9m / 10s ~20m） | **★ v3.1 单采原生 1080p 主力版**：内置 W6A8 1-shot GPU INT8 + `1-GEMM` 融合 QKV + SM89 融合 ConvRot DLL + 4 相位 3D Morton (`sol_morton_curve=auto`) + `singlepass_15_kernel_fast` + 默认 **`teacache_budget=0.15`**（5s 1080p DiT **`13m 53s` / 提速 `1.50×` / 峰值 `6.70 GB`**）；把 `teacache_budget` 改回 `0.0` 即切零跳步无损天花板（`17m 15s` / `1.21×` / 锐度与运动发丝反超原基准）；`SafeCorrector` 默认 Bypass 关闭（`noCorr`），选中 `#202/#203` 按 `Ctrl+B` 一键开 `earlyCorr` |
 
-> - **实测说明**：Sulphur-3 **单采**已在 RTX 4060 Laptop 8GB / 32GB RAM 上实测验证（INT8 5s 1080p 124f 全程通过；W6A8 15 步 1080p 22f 锐度 `ew=2.70/3.21px` 与 128px 块缝 `1.164×` 通过；113.4W 满血功耗与 99.8% 降换页通过；W6A8 5s/10s/15s 长时长完整出片计时待后续补测）。Sulphur-3 **双采工作流目前尚未实机端到端测试，暂未上传**。
-> - **量化质量排序**：`INT8 + V1 dense_sage + noCorr`（画质天花板）> **`W6A8 (14.89 GiB) + singlepass_15_fast + noCorr`**（8GB/32GB 综合主力首推，113.4W 满血、零换页、锐度追平 dense）> 挂 `s3_corrector`（`earlyCorr` > 全程）≫ `W4A8`（**4-bit 质量太差，不推荐使用**）。
+> - **实测说明**：5s 1080p（124f）已完成 Exp 1–Exp 5 完整对比（详细数据、动态区锐度与 1.3 MP 标定见 [`../docs/BENCHMARKS_AND_TUNING.md`](../docs/BENCHMARKS_AND_TUNING.md)）。Sulphur-3 **双采工作流目前尚未实机端到端测试，暂未上传**。
+> - **量化质量排序**：`INT8 + dense_sage + noCorr`（极限天花板）> **`W6A8 (14.89 GiB) + singlepass_15_kernel_fast + noCorr`**（8GB/32GB 综合主力首推，107–113W 满血、零换页）> 挂 `s3_corrector`（`earlyCorr` > 全程）≫ `W4A8`（**4-bit 质量太差，不推荐使用**）。
 
 ## 一、v2.9 四套主力单窗工作流（推荐直接拖入 ComfyUI）
 
