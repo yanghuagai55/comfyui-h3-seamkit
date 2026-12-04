@@ -37,3 +37,6 @@ docs/V3_VERIFICATION_AND_HANDOFF_GUIDE.md
 
 # 本地训练素材
 /hoyo_teacher_kit/
+
+# 超级大刀内部研究方案、提案与上游参考源码（本地留档，不进仓库）
+super_surgery_lab/

@@ -101,6 +101,8 @@ try:
     from .seamkit_ext import quant_fast_ops as _seamkit_quant
     from .seamkit_ext import progressive_res as _seamkit_prog
     from .seamkit_ext import fused_convrot_ops as _seamkit_fused_convrot
+    from .seamkit_ext import sm89_sage_ops as _seamkit_sm89_sage
+    from .seamkit_ext import sm89_sol_ops as _seamkit_sm89_sol
     from .seamkit_ext.sol_schedule import (
         VALID_SOL_SCHEDULES as _VALID_SOL_SCHEDULES,
         align_token_aug as _align_token_aug,
@@ -121,6 +123,8 @@ except ImportError:  # flat import (standalone scripts / tests loading chunked_s
     from seamkit_ext import quant_fast_ops as _seamkit_quant  # type: ignore[no-redef]
     from seamkit_ext import progressive_res as _seamkit_prog  # type: ignore[no-redef]
     from seamkit_ext import fused_convrot_ops as _seamkit_fused_convrot  # type: ignore[no-redef]
+    from seamkit_ext import sm89_sage_ops as _seamkit_sm89_sage  # type: ignore[no-redef]
+    from seamkit_ext import sm89_sol_ops as _seamkit_sm89_sol  # type: ignore[no-redef]
     from seamkit_ext.sol_schedule import (  # type: ignore[no-redef]
         VALID_SOL_SCHEDULES as _VALID_SOL_SCHEDULES,
         align_token_aug as _align_token_aug,
@@ -574,6 +578,7 @@ def _build_sol_context(layout, seq_len: int, sol_cfg: dict, transformer_options:
         if step_dec.extra_dense_spec:
             n_blk_cfg = int(sol_cfg.get("num_blocks", 50) or 50)
             eff_dense = eff_dense | _parse_dense_blocks(step_dec.extra_dense_spec, n_blk_cfg)
+    eff_q_outlier_guard = float(step_dec.q_outlier_guard) if step_dec is not None else 0.0
 
     sink_mode = str(sol_cfg.get("sol_sink_mode", "exact_kv_and_rows"))
     step_sink_q = step_dec.sink_q_mode if step_dec is not None else None
@@ -625,6 +630,8 @@ def _build_sol_context(layout, seq_len: int, sol_cfg: dict, transformer_options:
             sol_cfg.get("sol_stream_chunk_tokens", _seamkit_stream.DEFAULT_CHUNK_TOKENS)
         ),
         "stream_stats": sol_cfg.get("sol_stream_stats"),
+        "sm89_attn_engine": str(sol_cfg.get("sm89_attn_engine", "off") or "off"),
+        "q_outlier_guard": eff_q_outlier_guard,
     }
 
     _apply_a3_context(sol_ctx, transformer_options, layout, seq_len)
@@ -1043,6 +1050,8 @@ def _attend_group_streaming(
         pass_counter=sol_ctx.get("_a2_pass_counter"),
         rope_already_permuted=True,
         defer_inv_perm=defer_inv_perm,
+        sm89_attn_engine=str(sol_ctx.get("sm89_attn_engine", "off") or "off"),
+        q_outlier_guard=float(sol_ctx.get("q_outlier_guard", 0.0) or 0.0),
     )
 
 
@@ -1055,20 +1064,32 @@ def _attend_group(
     block_idx: int | None = None,
     attn_temp_scale: float = 1.0,
     dense_attn_backend: str = "sage_sm89_fp8",
+    sm89_attn_engine: str = "off",
 ) -> torch.Tensor:
-    """Dispatch one head group `[1, S, g, 128]` to either `ck.sol_attn` sparse Sage or dense KJ Sage."""
+    """Dispatch one head group `[1, S, g, 128]` to Sol-Attn (SM89 custom or stock ck) or dense Sage."""
     if isinstance(q_g, list):
         _qk_box = q_g
         q_g, k_g = _qk_box[0], _qk_box[1]
         _qk_box.clear()
         del _qk_box
+    eff_sm89_eng = str(
+        (sol_ctx.get("sm89_attn_engine") if sol_ctx is not None else None)
+        or sm89_attn_engine
+        or "off"
+    )
+    can_use_sm89_sol = (
+        eff_sm89_eng != "off"
+        and q_g.dtype == torch.bfloat16
+        and int(q_g.shape[0]) == 1
+        and _seamkit_sm89_sol.is_available()
+    )
     if (
         sol_ctx is not None
         and (block_idx is None or block_idx not in sol_ctx["dense_blocks"])
         and q_g.is_cuda
         and q_g.dtype in (torch.bfloat16, torch.float16)
         and q_g.shape[-1] == 128
-        and _sol_attn_available
+        and (_sol_attn_available or can_use_sm89_sol)
     ):
         v_g = make_v_fn()
         shift_inv = None
@@ -1092,19 +1113,36 @@ def _attend_group(
         sol_kb = sol_ctx.get("key_bias")
         if sol_kb is not None and int(sol_kb.numel()) != int(q_g.shape[1]):
             sol_kb = None          # shape drift (should never happen) -> stay mass-unweighted
-        o_g = _ck.sol_attn(
-            q_g,
-            k_g,
-            v_g,
-            tau=sol_tau,
-            scale=sol_scale,
-            topk_ratio=sol_ctx["topk_ratio"],
-            sink_blocks=list(sol_ctx["sink_blocks"]),
-            sink_q=list(sol_ctx["sink_q"]),
-            key_bias=sol_kb,
-            tail=True,
-            token_aug=sol_aug,
-        )
+        if can_use_sm89_sol:
+            o_g = _seamkit_sm89_sol.sm89_sol_attn(
+                q_g,
+                k_g,
+                v_g,
+                tau=sol_tau,
+                scale=sol_scale,
+                topk_ratio=sol_ctx["topk_ratio"],
+                sink_blocks=list(sol_ctx["sink_blocks"]),
+                sink_q=list(sol_ctx["sink_q"]),
+                key_bias=sol_kb,
+                tail=True,
+                token_aug=sol_aug,
+                engine=eff_sm89_eng,
+                q_outlier_guard=float(sol_ctx.get("q_outlier_guard", 0.0) or 0.0),
+            )
+        else:
+            o_g = _ck.sol_attn(
+                q_g,
+                k_g,
+                v_g,
+                tau=sol_tau,
+                scale=sol_scale,
+                topk_ratio=sol_ctx["topk_ratio"],
+                sink_blocks=list(sol_ctx["sink_blocks"]),
+                sink_q=list(sol_ctx["sink_q"]),
+                key_bias=sol_kb,
+                tail=True,
+                token_aug=sol_aug,
+            )
         del q_g, k_g, v_g
         if shift_inv is not None:
             _permute_nhd_span_inplace(o_g, shift_va, shift_vb, shift_inv)
@@ -1115,6 +1153,7 @@ def _attend_group(
         _qk_fwd, None, make_v_fn, dtype,
         attn_temp_scale=attn_temp_scale,
         dense_attn_backend=dense_attn_backend,
+        sm89_attn_engine=eff_sm89_eng,
     )
 
 
@@ -1506,6 +1545,7 @@ def _make_chunked_run_blocks(
     out_proj_mode: str = "auto",
     step_cache: _seamkit_cache.H3StepCache | None = None,
     dense_attn_backend: str = "sage_sm89_fp8",
+    sm89_attn_engine: str = "off",
 ):
     """Wrap `MiniMaxH3Model._run_blocks` to manage BF16/Rotated-INT8 LoRA side-branches, Split-Band RoPE, & Sol-Attn Morton reordering."""
     static_loras = static_loras or {}
@@ -1514,10 +1554,12 @@ def _make_chunked_run_blocks(
     rope_hf_scale = float(rope_hf_scale)
     attn_temp_scale = float(attn_temp_scale)
     dense_attn_backend = str(dense_attn_backend or "sage_sm89_fp8")
+    sm89_attn_engine = str(sm89_attn_engine or "off")
     dynamic_opt_cache: dict[
         tuple,
         tuple[list[tuple[torch.Tensor, torch.Tensor, float]], tuple[torch.Tensor, torch.Tensor] | None],
     ] = {}
+    preflight_state: dict[str, object] = {"sig": None, "last_sigma": None, "result": None}
 
     def chunked_sage_run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
         blocks = getattr(self, "blocks", None) or ()
@@ -1526,9 +1568,30 @@ def _make_chunked_run_blocks(
         wddm = None
         if ext_accel and os.name == "nt" and h.is_cuda and s >= _seamkit_wddm.HIGH_RES_SEQ and blocks:
             req_hc = max(head_chunks, int(transformer_options.get("minimax_head_chunks") or 0))
-            preflight = _seamkit_wddm.preflight_high_res(
-                s, req_hc, out_proj_mode, int(blocks[0].attn.heads), device=h.device, override_exact=True,
+            pf_sig = (int(s), int(req_hc), str(out_proj_mode), int(blocks[0].attn.heads))
+            _sig_t = transformer_options.get("sigmas") if isinstance(transformer_options, dict) else None
+            _pf_sigma = (
+                float(_sig_t.flatten()[0].item())
+                if (_sig_t is not None and torch.is_tensor(_sig_t) and _sig_t.numel() > 0)
+                else None
             )
+            _prev_sigma = preflight_state["last_sigma"]
+            _need_pf = (
+                preflight_state["result"] is None
+                or preflight_state["sig"] != pf_sig
+                or _pf_sigma is None
+                or (_prev_sigma is not None and _pf_sigma > float(_prev_sigma) + 1e-3)
+            )
+            if _need_pf:
+                preflight = _seamkit_wddm.preflight_high_res(
+                    s, req_hc, out_proj_mode, int(blocks[0].attn.heads), device=h.device, override_exact=True,
+                )
+                preflight_state["sig"] = pf_sig
+                preflight_state["result"] = preflight
+            else:
+                preflight = preflight_state["result"]
+            if _pf_sigma is not None:
+                preflight_state["last_sigma"] = _pf_sigma
             wddm = preflight, _seamkit_wddm.WddmSentinel()
 
         # 1. Intercept any remaining INT8 LoRA LowVramPatch / BypassForwardHook BEFORE
@@ -1649,6 +1712,12 @@ def _make_chunked_run_blocks(
         else:
             transformer_options.pop("_chunked_sage_dense_attn_backend", None)
 
+        prev_sm89_engine = transformer_options.get("_chunked_sage_sm89_attn_engine")
+        if sm89_attn_engine != "off":
+            transformer_options["_chunked_sage_sm89_attn_engine"] = sm89_attn_engine
+        else:
+            transformer_options.pop("_chunked_sage_sm89_attn_engine", None)
+
         # Optional Split-Band Spatial RoPE un-squishing for >1.35MP (e.g. native 1080p):
         # Scales ONLY high spatial frequencies (k=0..5, cosine taper k=6..7 -> 1.0) on video rows
         # va:vb, keeping low spatial bands (k=8..15), time axis, ref_img, and stereo audio 100% untouched.
@@ -1762,7 +1831,8 @@ def _make_chunked_run_blocks(
                         flush=True,
                     )
                 else:
-                    anchor_cpu = step_cache.snapshot_anchor(h, active_morton)
+                    need_capture = step_cache.should_capture_step(cur_sigma, sample_sigmas)
+                    anchor_cpu = step_cache.snapshot_anchor(h, active_morton) if need_capture else None
                     for b_i in range(1, len(blocks)):
                         blk = blocks[b_i]
                         _mp.prefetch_queue_pop(prefetch_queue, h.device, blk, malloc_scope="block")
@@ -1803,6 +1873,10 @@ def _make_chunked_run_blocks(
                 transformer_options.pop("_chunked_sage_dense_attn_backend", None)
             else:
                 transformer_options["_chunked_sage_dense_attn_backend"] = prev_dense_backend
+            if prev_sm89_engine is None:
+                transformer_options.pop("_chunked_sage_sm89_attn_engine", None)
+            else:
+                transformer_options["_chunked_sage_sm89_attn_engine"] = prev_sm89_engine
             if prev_loras is None:
                 transformer_options.pop("_chunked_sage_active_loras", None)
             else:
@@ -1819,10 +1893,10 @@ def _make_chunked_run_blocks(
                 transformer_options.pop("_chunked_sage_sol_ctx", None)
             else:
                 transformer_options["_chunked_sage_sol_ctx"] = prev_ctx
-        # Between diffusion steps on <=10GB long-sequence runs (10s/15s 1080p), flush idle
-        # cudaMallocAsync pools (~3ms/step) so Step 2+ never inherits Step 1's WDDM-evicted
-        # Shared-GPU-Memory pages (prevents 389s -> 690s Step-2 PCIe paging cliff).
-        if torch.is_tensor(h) and h.is_cuda and int(h.shape[0]) >= 100_000:
+        # Between diffusion steps on <=10GB long-sequence runs (5s 1080p / 10s-15s 1.33MP+),
+        # flush idle cudaMallocAsync pools (~3ms/step) so Step 1+ Sparse never inherits Step 0's
+        # Dense allocator segments (prevents WDDM Shared-GPU-Memory paging cliff).
+        if torch.is_tensor(h) and h.is_cuda and int(h.shape[0]) >= 80_000:
             try:
                 _tot_v = int(torch.cuda.get_device_properties(h.device).total_memory)
                 if _tot_v < int(12.0 * (1024 ** 3)):
@@ -2010,12 +2084,16 @@ def _staged_sageattn_nhd(
     dtype: torch.dtype,
     attn_temp_scale: float = 1.0,
     dense_attn_backend: str = "sage_sm89_fp8",
+    sm89_attn_engine: str = "off",
 ) -> torch.Tensor:
     """KJ-identical SageAttention2++ on NHD [1, S, g, D], deferring V projection until BF16 Q/K are freed.
 
     When `dense_attn_backend == "ck_pure_int8"` and `comfy_kitchen.sage_attention.is_available()`,
     uses `comfy_kitchen`'s pure-INT8 `prequantize_int8_attention` + `int8_attention_from_prequantized`
     over zero-copy HND views so BF16 Q/K/V are released before output allocation.
+    When `dense_attn_backend == "sage_sm89_fp8"` and `sm89_attn_engine == "fp8_pv"` on SM89
+    (BF16, B=1, D=128) with `sm89_sage_ops` available, uses our standalone zero-Triton,
+    zero-`v_tp`-peak Proto P5 kernel (`BQ=64, BK=128, 3 CTA/SM`).
     """
     if isinstance(q, list):
         _qk_box = q
@@ -2048,6 +2126,35 @@ def _staged_sageattn_nhd(
         return o if o.dtype == dtype else o.to(dtype)
 
     arch = _cuda_archs[0] if _cuda_archs else None
+
+    if (
+        arch == "sm89"
+        and sm89_attn_engine == "fp8_pv"
+        and q.is_cuda
+        and q.dtype == torch.bfloat16
+        and k is not None
+        and k.dtype == torch.bfloat16
+        and int(q.shape[0]) == 1
+        and int(head_dim) == 128
+        and _seamkit_sm89_sage.is_available()
+    ):
+        seq_len = int(q.shape[1])
+        tp_p5 = ((seq_len + 127) // 128) * 128
+        q_int8, q_scale, k_int8, k_scale, _ = _seamkit_sm89_sage.sm89_dense_qk_smooth_quant(
+            q, k, smooth_k=True, tp=tp_p5
+        )
+        del q, k
+        v = get_v_fn()
+        v_fp8, v_scale = _seamkit_sm89_sage.sm89_dense_v_fp8_notmp(
+            v, tp=tp_p5, scale_max=2.25
+        )
+        del v
+        o = _seamkit_sm89_sage.sm89_dense_fp8_pv_p5(
+            q_int8, q_scale, k_int8, k_scale, v_fp8, v_scale,
+            seq_len=seq_len, sm_scale=sm_scale,
+        )
+        del q_int8, q_scale, k_int8, k_scale, v_fp8, v_scale
+        return o if o.dtype == dtype else o.to(dtype)
 
     if arch in {"sm80", "sm86"}:
         k.sub_(k.mean(dim=1, keepdim=True))
@@ -2475,16 +2582,21 @@ def _max_group_heads_for_chunks(heads: int, n_groups: int, convrot_unit: int = 2
 
 
 def _activation_vram_budget_bytes(total_vram_bytes: int) -> int:
-    """WDDM Sysmem-spill-free activation VRAM budget (6/8/10/12/16/24GB+): `B_act(V) = 0.88*V - 0.90 GiB`.
+    """WDDM Sysmem-spill-free activation VRAM budget (6/8/10/12/16/24GB+): `B_act(V) = 0.88*V - 1.84 GiB`.
 
-    Empirically bracketed on RTX 4060 8GB (Windows WDDM):
-    - 10s 1080p hc=4 (`6.00 GiB` <= `6.14 GiB`): 0 spill, full TDP (`202s/it`);
-    - 15s 1080p hc=14 (`5.20 GiB` <= `6.14 GiB`): 0 spill, full TDP (`7.1/8.0 GB`);
-    - 15s 1080p hc=7 (`6.64 GiB` > `6.14 GiB`): triggers silent WDDM Sysmem fallback (`7.6/8.0 GB`, `29W/58°C` PCIe stall).
+    Empirically bracketed on RTX 4060 8GB (Windows 11 WDDM + ComfyUI DynamicVRAM async-offload
+    + W6A8->INT8 1-shot decode, where non-activation resident overhead is ~1.40-1.55 GiB and
+    WDDM shared-memory spill begins at ~7.20 GiB reserved):
+    - 5s/10s 1.33MP & 5s 1080p (`S<=97k`, hc=2, `2.16-4.16 GiB <= 5.20 GiB`): 0 spill, 113-120W;
+    - 15s 1.33MP (`S=142,809`):
+      - hc=2 (`5.97 GiB` est) reserved `7.28 GiB > 7.2 GiB` -> WDDM spill (`30-54W`, `635-1169s/it`);
+      - hc=4 (`4.22 GiB <= 5.20 GiB`, uniform `[14]*4`): `~5.55 GiB` reserved, 0 spill, 16% faster/block;
+    - 10s 1080p (`S=152k`, A2 streaming, hc=4, `4.51 GiB <= 5.20 GiB`): 0 spill, uniform `[14]*4`;
+    - 15s 1080p (`S=224k`, hc=14, `4.68-5.00 GiB <= 5.20 GiB`): 0 spill, uniform `[4]*14`.
     """
     gib = 1024 ** 3
     v_gib = float(total_vram_bytes) / gib
-    return int(max(2.0, 0.88 * v_gib - 0.90) * gib)
+    return int(max(2.0, 0.88 * v_gib - 1.84) * gib)
 
 
 def _estimate_block_peak_bytes(
@@ -2593,6 +2705,7 @@ def _resolve_vram_plan(
     sol_chunk_tokens: int = 4096,
     force_streaming: bool = False,
     prequant_int8: bool = True,
+    include_dense_peak: bool = False,
 ) -> tuple[str, int, int, float, float, float]:
     """Deterministically solve `(eff_mode, eff_hc, eff_tc, attn_gib, mlp_gib, budget_gib)` from closed-form VRAM math.
 
@@ -2665,11 +2778,25 @@ def _resolve_vram_plan(
             seq_len, hidden, heads, head_dim, ffn, g_cand, req_tc, eff_mode, use_sol, sol_token_aug, dtype_bytes, lora_rank_sum,
             sol_streaming, sol_chunk_tokens, prequant_int8=prequant_int8,
         )
-        # Non-uniform head partitions (e.g. hc=10 -> [6]*8 + [4]*2) force cudaMallocAsync to keep
-        # a second distinct sol_attn workspace pool (`ws(g_min)`) alongside `ws(g_max)`, pushing
-        # 8GB WDDM cards into Shared GPU Memory spill (verified live on 15s 1080p: 389s -> 690s+).
-        if use_sol and not sol_streaming and g_min < g_cand:
-            ap += _sol_attn_workspace_bytes(seq_len, g_min, sol_token_aug)
+        # Non-uniform head partitions (e.g. hc=3 -> [20,18,18] or hc=10 -> [6]*8+[4]*2) force
+        # PyTorch's caching allocator / cudaMallocAsync to keep a second distinct size class
+        # (`ws(g_min)` for Sol-Attn, or `q_g(g_min)+k_g(g_min)` for Dense) alongside `g_max`,
+        # inflating reserved VRAM and pushing 8GB WDDM cards into Shared GPU Memory spill.
+        if g_min < g_cand:
+            if use_sol:
+                ap += _sol_attn_workspace_bytes(seq_len, g_min, sol_token_aug)
+            else:
+                ap += 2 * dtype_bytes * int(g_min) * int(head_dim) * int(seq_len)
+        if use_sol and include_dense_peak:
+            # Mixed sparse + boundary-dense steps (e.g. dense_blocks={0-3,46-49}) MUST pick one
+            # uniform `hc` across all 50 blocks so allocator pools never split mid-step.
+            ap_dense, _ = _estimate_block_peak_bytes(
+                seq_len, hidden, heads, head_dim, ffn, g_cand, req_tc, eff_mode, False, sol_token_aug, dtype_bytes, lora_rank_sum,
+                False, sol_chunk_tokens, prequant_int8=prequant_int8,
+            )
+            if g_min < g_cand:
+                ap_dense += 2 * dtype_bytes * int(g_min) * int(head_dim) * int(seq_len)
+            ap = max(ap, ap_dense)
         if ap <= budget:
             hc_safe = cand
             break
@@ -2705,6 +2832,12 @@ def _resolve_vram_plan(
         seq_len, hidden, heads, head_dim, ffn, g_final, eff_tc, eff_mode, use_sol, sol_token_aug, dtype_bytes, lora_rank_sum,
         sol_streaming, sol_chunk_tokens, prequant_int8=prequant_int8,
     )
+    if use_sol and include_dense_peak:
+        ap_dense_fin, _ = _estimate_block_peak_bytes(
+            seq_len, hidden, heads, head_dim, ffn, g_final, eff_tc, eff_mode, False, sol_token_aug, dtype_bytes, lora_rank_sum,
+            False, sol_chunk_tokens, prequant_int8=prequant_int8,
+        )
+        ap_fin = max(ap_fin, ap_dense_fin)
     return eff_mode, eff_hc, eff_tc, ap_fin / gib, mp_fin / gib, budget / gib
 
 
@@ -2733,6 +2866,7 @@ def _resolve_safe_chunks(
     lora_rank_sum: int = 0,
     sol_streaming: bool = False,
     sol_chunk_tokens: int = 4096,
+    include_dense_peak: bool = False,
 ) -> tuple[int, int]:
     """Backwards-compatible wrapper returning `(eff_hc, eff_tc)` from the analytical VRAM solver."""
     _, eff_hc, eff_tc, _, _, _ = _resolve_vram_plan(
@@ -2741,6 +2875,7 @@ def _resolve_safe_chunks(
         device=device, use_sol=use_sol, sol_token_aug=sol_token_aug,
         dtype_bytes=dtype_bytes, lora_rank_sum=lora_rank_sum,
         sol_streaming=sol_streaming, sol_chunk_tokens=sol_chunk_tokens,
+        include_dense_peak=include_dense_peak,
     )
     return eff_hc, eff_tc
 
@@ -2969,6 +3104,7 @@ def _run_chunked_attention_int8(
     out_merge: int = 1,
     enable_quant_fast_path: bool = True,
     dense_attn_backend: str = "sage_sm89_fp8",
+    sm89_attn_engine: str = "off",
 ) -> None:
     """INT8 TensorWise ConvRot fast path: fused RMS-AdaLN-Gather-ConvRot + 1-GEMM A2 QKV + CUTLASS residual epilogue."""
     s, hidden = x.shape
@@ -3322,6 +3458,7 @@ def _run_chunked_attention_int8(
                             _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
                             attn_temp_scale=attn_temp_scale,
                             dense_attn_backend=dense_attn_backend,
+                            sm89_attn_engine=sm89_attn_engine,
                         )
                         del _qk_box
                     o_g_2d = o_g.view(s, g * head_dim)
@@ -3403,6 +3540,7 @@ def _run_chunked_attention_int8(
             _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
             attn_temp_scale=attn_temp_scale,
             dense_attn_backend=dense_attn_backend,
+            sm89_attn_engine=sm89_attn_engine,
         )
         del _qk_box
         hs = he
@@ -3472,6 +3610,7 @@ def _run_chunked_attention_dense(
     out_loras=None,
     attn_temp_scale: float = 1.0,
     dense_attn_backend: str = "sage_sm89_fp8",
+    sm89_attn_engine: str = "off",
 ) -> None:
     """Dense BF16/FP16/LoRA path: zero full `[S, 21504]` QKV buffer, 100% algebraically exact in both modes."""
     s = x.shape[0]
@@ -3539,6 +3678,7 @@ def _run_chunked_attention_dense(
                             _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
                             attn_temp_scale=attn_temp_scale,
                             dense_attn_backend=dense_attn_backend,
+                            sm89_attn_engine=sm89_attn_engine,
                         )
                         del _qk_box
                         o_g_2d = o_g.view(s, g * head_dim)
@@ -3582,6 +3722,7 @@ def _run_chunked_attention_dense(
                 _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
                 attn_temp_scale=attn_temp_scale,
                 dense_attn_backend=dense_attn_backend,
+                sm89_attn_engine=sm89_attn_engine,
             )
             del _qk_box
             hs = he
@@ -3622,6 +3763,7 @@ def _run_chunked_attention_w4a8(
     out_loras=None,
     attn_temp_scale: float = 1.0,
     dense_attn_backend: str = "sage_sm89_fp8",
+    sm89_attn_engine: str = "off",
 ) -> None:
     """Track B: Chunked `AsymW4A8Int8Layout` (W4A8/W6A8) Attention + Sol-Attn + A1/A2/A3 + streaming out_proj."""
     s = x.shape[0]
@@ -3783,6 +3925,7 @@ def _run_chunked_attention_w4a8(
                                 _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
                                 attn_temp_scale=attn_temp_scale,
                                 dense_attn_backend=dense_attn_backend,
+                                sm89_attn_engine=sm89_attn_engine,
                             )
                             del _qk_box
                         o_g_2d = o_g.view(s, g * head_dim)
@@ -3832,6 +3975,7 @@ def _run_chunked_attention_w4a8(
                     _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
                     attn_temp_scale=attn_temp_scale,
                     dense_attn_backend=dense_attn_backend,
+                    sm89_attn_engine=sm89_attn_engine,
                 )
                 del _qk_box
             hs = he
@@ -4141,11 +4285,7 @@ def _make_chunked_attn_forward(head_chunks: int, token_chunk: int, out_proj_mode
             n_groups = max(n_groups, int(transformer_options["minimax_head_chunks"]))
         sol_ctx = transformer_options.get("_chunked_sage_sol_ctx") if isinstance(transformer_options, dict) else None
         block_idx = transformer_options.get("block_index") if isinstance(transformer_options, dict) else None
-        block_is_dense = (
-            sol_ctx is not None
-            and block_idx is not None
-            and block_idx in (sol_ctx.get("dense_blocks") or ())
-        )
+        has_dense_blocks_sa = bool(sol_ctx and sol_ctx.get("dense_blocks"))
         qkv_loras_sa = _get_linear_loras(self.qkv_proj, transformer_options)
         out_loras_sa = _get_linear_loras(self.out_proj, transformer_options)
         lora_r_sa = sum(int(a.shape[0]) for _, a, _ in qkv_loras_sa) + sum(int(a.shape[0]) for _, a, _ in out_loras_sa)
@@ -4156,11 +4296,13 @@ def _make_chunked_attn_forward(head_chunks: int, token_chunk: int, out_proj_mode
             sol_token_aug=_sol_ctx_max_aug(sol_ctx),
             dtype_bytes=x.element_size(),
             lora_rank_sum=lora_r_sa,
-            sol_streaming=(_a2_enabled(sol_ctx) and not block_is_dense),
+            sol_streaming=_a2_enabled(sol_ctx),
             sol_chunk_tokens=int(sol_ctx.get("stream_chunk_tokens", 4096)) if sol_ctx else 4096,
+            include_dense_peak=has_dense_blocks_sa,
         )
         attn_temp_scale = float(transformer_options.get("_chunked_sage_attn_temp", 1.0)) if isinstance(transformer_options, dict) else 1.0
         dense_attn_backend = str(transformer_options.get("_chunked_sage_dense_attn_backend", "sage_sm89_fp8")) if isinstance(transformer_options, dict) else "sage_sm89_fp8"
+        sm89_attn_engine = str(transformer_options.get("_chunked_sage_sm89_attn_engine", "off")) if isinstance(transformer_options, dict) else "off"
 
         qw = mm.cast_to(self.q_norm.weight, device=device) if rope_freqs is not None else None
         kw = mm.cast_to(self.k_norm.weight, device=device) if rope_freqs is not None else None
@@ -4252,6 +4394,7 @@ def _make_chunked_attn_forward(head_chunks: int, token_chunk: int, out_proj_mode
                         _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
                         attn_temp_scale=attn_temp_scale,
                         dense_attn_backend=dense_attn_backend,
+                        sm89_attn_engine=sm89_attn_engine,
                     )
                     del _qk_box
                     hs = he
@@ -4283,6 +4426,7 @@ def _make_chunked_attn_forward(head_chunks: int, token_chunk: int, out_proj_mode
                         _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
                         attn_temp_scale=attn_temp_scale,
                         dense_attn_backend=dense_attn_backend,
+                        sm89_attn_engine=sm89_attn_engine,
                     )
                     del _qk_box
                     hs = he
@@ -4315,6 +4459,7 @@ def _make_chunked_attn_forward(head_chunks: int, token_chunk: int, out_proj_mode
                         lambda _hs=hs, _he=he: v_all[:, :, _hs:_he].contiguous(),
                         dtype,
                         dense_attn_backend=dense_attn_backend,
+                        sm89_attn_engine=sm89_attn_engine,
                     )
                     hs = he
                 del q_all, k_all, v_all
@@ -4386,17 +4531,18 @@ def _make_chunked_block_forward(
         if wddm is not None and preflight.bumped:
             req_groups = preflight.head_chunks
         sol_ctx = transformer_options.get("_chunked_sage_sol_ctx") if isinstance(transformer_options, dict) else None
-        block_is_dense = (
-            sol_ctx is not None
-            and block_idx is not None
-            and block_idx in (sol_ctx.get("dense_blocks") or ())
-        )
         attn_temp_scale = float(transformer_options.get("_chunked_sage_attn_temp", 1.0)) if isinstance(transformer_options, dict) else 1.0
         dense_attn_backend = str(transformer_options.get("_chunked_sage_dense_attn_backend", "sage_sm89_fp8")) if isinstance(transformer_options, dict) else "sage_sm89_fp8"
+        sm89_attn_engine = str(transformer_options.get("_chunked_sage_sm89_attn_engine", "off")) if isinstance(transformer_options, dict) else "off"
         qkv_loras = _get_linear_loras(self.attn.qkv_proj, transformer_options)
         out_loras = _get_linear_loras(self.attn.out_proj, transformer_options)
         lora_rank_sum = sum(int(a.shape[0]) for _, a, _ in qkv_loras) + sum(int(a.shape[0]) for _, a, _ in out_loras)
         ffn_dim = int(self.mlp.fc1.out_features) // 2
+        has_dense_blocks = bool(sol_ctx and sol_ctx.get("dense_blocks"))
+        step_sol_streaming = (
+            _a2_enabled(sol_ctx)
+            and _block_qkv_supports_a2(self, enable_quant_fast_path)
+        )
         eff_mode, n_groups, eff_token_chunk, pred_attn_gib, pred_mlp_gib, budget_gib = _resolve_vram_plan(
             head_chunks=req_groups,
             token_chunk=token_chunk,
@@ -4411,11 +4557,7 @@ def _make_chunked_block_forward(
             sol_token_aug=_sol_ctx_max_aug(sol_ctx),
             dtype_bytes=x.element_size(),
             lora_rank_sum=lora_rank_sum,
-            sol_streaming=(
-                _a2_enabled(sol_ctx)
-                and not block_is_dense
-                and _block_qkv_supports_a2(self, enable_quant_fast_path)
-            ),
+            sol_streaming=step_sol_streaming,
             sol_chunk_tokens=int(sol_ctx.get("stream_chunk_tokens", 4096)) if sol_ctx else 4096,
             force_streaming=force_streaming,
             prequant_int8=(
@@ -4426,6 +4568,7 @@ def _make_chunked_block_forward(
                     and getattr(getattr(getattr(self.attn.qkv_proj, "weight", None), "_params", None), "correction", None) is None
                 )
             ),
+            include_dense_peak=has_dense_blocks,
         )
         out_merge = 1
         g_show = _max_group_heads_for_chunks(int(self.attn.heads), n_groups)
@@ -4477,6 +4620,7 @@ def _make_chunked_block_forward(
                         out_merge=out_merge,
                         enable_quant_fast_path=enable_quant_fast_path,
                         dense_attn_backend=dense_attn_backend,
+                        sm89_attn_engine=sm89_attn_engine,
                     )
                     handled = True
                 elif enable_quant_fast_path and _seamkit_quant.is_w4a8_grouped(w_qkv) and x.is_cuda:
@@ -4487,6 +4631,7 @@ def _make_chunked_block_forward(
                         qkv_loras=qkv_loras, out_loras=out_loras,
                         attn_temp_scale=attn_temp_scale,
                         dense_attn_backend=dense_attn_backend,
+                        sm89_attn_engine=sm89_attn_engine,
                     )
                     handled = True
                 elif not isinstance(w_qkv, qops.QuantizedTensor):
@@ -4497,6 +4642,7 @@ def _make_chunked_block_forward(
                         qkv_loras=qkv_loras, out_loras=out_loras,
                         attn_temp_scale=attn_temp_scale,
                         dense_attn_backend=dense_attn_backend,
+                        sm89_attn_engine=sm89_attn_engine,
                     )
                     handled = True
                 else:
@@ -4862,6 +5008,10 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                     tooltip=(
                         "Track A 每步差异化调度（按当前 sigma 自动切换稀疏/稠密与层调度，默认 off 关闭）：\n"
                         "• off：关闭，所有步使用统一节点参数；\n"
+                        "• singlepass_12_const_safe（Top-1 零 TeaCache 首推，配合 CONST-2M + beta 11–12 步）："
+                        "Step 0 全稠密、Step 1/末步边界稠密(0-3,46-49)+超紧高召回、Steps 2–4 全 50 层 uniform(aug=64) + 完整前缀 sink_q；\n"
+                        "• singlepass_15_kernel_safe（15 步稳健金标准）：Step 0/1/14 全稠密，Steps 2–4 uniform + 完整前缀 sink_q；\n"
+                        "• singlepass_15_kernel_fast（15 步激进极速档）：仅 Step 0 全稠密，Step 1/14 改高召回稀疏 + audio_only sink_q；\n"
                         "• early_fast_late_sharp（二采推荐）：sigma>0.35 开 u_shape_balanced + tau+0.10/aug=0 全力提速，"
                         "末步 sigma≤0.35 切回 uniform + tau-0.25/aug≥64 + 48-49 稠密保 1080p 武戏锐度；\n"
                         "• high_dense_mid_fast_low_sharp（一采 6 步推荐）：sigma≥0.90 全稠密构图、中段加速、末步精修；\n"
@@ -4977,9 +5127,9 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                     advanced=True,
                     tooltip=(
                         "Sol-Attn 视频重排 Morton 曲线（始终追加在最底，不影响旧槽位）：\n"
-                        "• auto：fast/extreme 档自动启用 4 相位移位 3D Morton (4×4×4)，safe/off 档保持 2d_frame 兼容；\n"
-                        "• 3d：4 相位移位 3D Morton (4×4×4)，时空局部性更强、有效召回更高；\n"
-                        "• 2d_frame：原版单帧 2D (8×8) Morton。"
+                        "• auto：默认对齐作者 PR #117 启用单帧 2d_frame (8×8)，避免 H3 非均匀 (1,4,4,4,4) 时间网格下 3D 立方块在推镜时涂抹细竖杆；\n"
+                        "• 2d_frame：单帧 2D (8×8) Morton（零跨帧运动涂抹，推荐）；\n"
+                        "• 3d：4 相位移位 3D Morton (4×4×4)（仅建议静态镜头可选）。"
                     ),
                 ),
                 io.Combo.Input(
@@ -4990,8 +5140,23 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                     advanced=True,
                     tooltip=(
                         "稠密注意力后端（用于稠密步/稠密层；始终追加在最底，不影响旧槽位）：\n"
-                        "• sage_sm89_fp8：默认 KJ SageAttention2++（SM89 INT8 QK + FP8 V）；\n"
-                        "• ck_pure_int8：comfy_kitchen 纯 INT8 sage_sdpa（预量化释放 BF16 Q/K/V 控峰值显存）。"
+                        "• sage_sm89_fp8：默认 SM89 INT8 QK + FP8 V（开启 sm89_attn_engine=fp8_pv 时自动走独立零 Triton P5 内核）；\n"
+                        "• ck_pure_int8：comfy_kitchen 纯 INT8 sage_sdpa（最高画质原生纯 INT8，预量化释放 BF16 Q/K/V 控峰值显存）。"
+                    ),
+                ),
+                io.Combo.Input(
+                    "sm89_attn_engine",
+                    options=["auto", "fp8_pv", "native_int8", "off"],
+                    default="auto",
+                    optional=True,
+                    advanced=True,
+                    tooltip=(
+                        "SM89 独立定制注意力引擎（零 CUTLASS / 零 Triton / 100% 兼容原生 W8A8 INT8 与 W6A8 权重；始终追加在最底）：\n"
+                        "• auto：加速档位（safe/fast/extreme）在 SM89 上自动开启 fp8_pv（Sol 块稀疏 P5 + 稠密 P5 + token_aug 5-8x 重构），"
+                        "若 fp8 不可用降级 native_int8；profile=off 或 H3_SEAMKIT_PATCH=0 时回退原版；\n"
+                        "• fp8_pv：强制启用跨动脉 SM89 FP8-PV 双 DLL（Sol 稀疏 P5 + 稠密 P5 + 零 v_tp 显存尖峰）；\n"
+                        "• native_int8：强制启用 100% 原生纯 INT8 3-CTA 流水线 Sol-Attn 引擎 2A（零 FP8）；\n"
+                        "• off：关闭定制 SM89 注意力 DLL，回退原版 comfy_kitchen + sageattention。"
                     ),
                 ),
             ],
@@ -5038,6 +5203,7 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
         progressive_switch_sigma: float = 0.90,
         sol_morton_curve: str = "auto",
         dense_attn_backend: str = "sage_sm89_fp8",
+        sm89_attn_engine: str = "auto",
     ) -> io.NodeOutput:
         if _cuda_archs is None:
             raise RuntimeError(
@@ -5177,7 +5343,12 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
 
         req_morton_curve = str(sol_morton_curve or "auto").strip().lower()
         if req_morton_curve == "auto":
-            eff_morton_curve = "3d" if _seamkit.profile_at_least(eff_profile, "fast") else "2d_frame"
+            # Align with upstream author PR #117 (`sol_attn_minimax_pr117`): MiniMax H3 uses
+            # non-uniform FRAME_PER_TOKEN=(1,4,4,4,4), so 3D (4x4x4) cubes span 13-16 real frames
+            # (0.54-0.67s) and smear moving thin vertical structures during camera push-in.
+            # Default `auto` to `2d_frame` (zero cross-frame smearing, 0% extra FLOPs); users
+            # may still explicitly select `"3d"` for static shots.
+            eff_morton_curve = "2d_frame"
         elif req_morton_curve in ("3d", "2d_frame"):
             eff_morton_curve = req_morton_curve
         else:
@@ -5196,6 +5367,47 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
         else:
             eff_dense_backend = "sage_sm89_fp8"
 
+        req_sm89_engine = str(sm89_attn_engine or "auto").strip().lower()
+        if req_sm89_engine not in ("auto", "fp8_pv", "native_int8", "off"):
+            req_sm89_engine = "auto"
+        if not _seamkit.is_enabled() or req_sm89_engine == "off":
+            eff_sm89_engine = "off"
+        elif req_sm89_engine == "auto":
+            if eff_profile == "off":
+                eff_sm89_engine = "off"
+            elif _seamkit_sm89_sol.is_available():
+                eff_sm89_engine = _seamkit_sm89_sol.resolve_engine("auto")
+            elif _seamkit_sm89_sage.is_available():
+                eff_sm89_engine = "fp8_pv"
+            else:
+                eff_sm89_engine = "off"
+        elif req_sm89_engine == "fp8_pv":
+            if _seamkit_sm89_sol.is_available():
+                eff_sm89_engine = _seamkit_sm89_sol.resolve_engine("fp8_pv")
+                if eff_sm89_engine != "fp8_pv":
+                    logger.warning(
+                        "MiniMaxH3ChunkedSageAttentionPatch: sm89_attn_engine=fp8_pv requested but "
+                        "sm89_sage_ops unavailable; falling back to %s.",
+                        eff_sm89_engine,
+                    )
+            elif _seamkit_sm89_sage.is_available():
+                eff_sm89_engine = "fp8_pv"
+            else:
+                logger.warning(
+                    "MiniMaxH3ChunkedSageAttentionPatch: sm89_attn_engine=fp8_pv unavailable on this host; "
+                    "falling back to stock backends."
+                )
+                eff_sm89_engine = "off"
+        else:  # "native_int8"
+            if _seamkit_sm89_sol.is_available():
+                eff_sm89_engine = "native_int8"
+            else:
+                logger.warning(
+                    "MiniMaxH3ChunkedSageAttentionPatch: sm89_attn_engine=native_int8 unavailable on this host; "
+                    "falling back to stock backends."
+                )
+                eff_sm89_engine = "off"
+
         sol_cfg = {
             "attention_mode": eff_attn_mode,
             "sol_tau": float(sol_tau),
@@ -5203,6 +5415,7 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             "sol_topk_ratio": float(sol_topk_ratio),
             "sol_sink_mode": str(sol_sink_mode),
             "sol_morton_curve": eff_morton_curve,
+            "sm89_attn_engine": eff_sm89_engine,
             "sol_min_tokens": int(sol_min_tokens),
             "sol_dense_blocks": str(sol_dense_blocks),
             "sol_dense_blocks_set": sol_dense_set,
@@ -5390,6 +5603,7 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             out_proj_mode=str(out_proj_mode),
             step_cache=step_cache_obj,
             dense_attn_backend=eff_dense_backend,
+            sm89_attn_engine=eff_sm89_engine,
         )
         m.add_object_patch(
             "diffusion_model._run_blocks",
@@ -5486,6 +5700,9 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             "sol_sink_mode": str(sol_sink_mode),
             "sol_morton_curve": eff_morton_curve,
             "dense_attn_backend": eff_dense_backend,
+            "sm89_attn_engine": eff_sm89_engine,
+            "sm89_sage_backend": _seamkit_sm89_sage.active_backend() if eff_sm89_engine == "fp8_pv" else "disabled",
+            "sm89_sol_backend": _seamkit_sm89_sol.active_backend() if eff_sm89_engine != "off" else "disabled",
             "fused_convrot_backend": _seamkit_fused_convrot.active_backend(),
             "lora_fast_mode": eff_lora_fast_mode,
             "lora_side_branch_layers": len(static_loras),
@@ -5518,6 +5735,8 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             _accel_str += " +fused_convrot(cuda)"
         if eff_dense_backend != "sage_sm89_fp8":
             _accel_str += f" +dense_attn={eff_dense_backend}"
+        if eff_sm89_engine != "off":
+            _accel_str += f" +sm89_attn={eff_sm89_engine}"
         if eff_step_profile != "off":
             _accel_str += f" +step={eff_step_profile}"
         if eff_step_cache_mode != "off":

@@ -20,13 +20,13 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "★ H3 武戏 1080p 工作流（v3.0 镜头动作修复 + 15s 提速）",
+      "title": "★ H3 武戏 1080p 工作流（v3.3 镜头动作修复 + 15s 提速）",
       "properties": {},
       "widgets_values": [
-        "# H3 武戏动作增强 · 原生 1080p 直出（v3.0 动作镜头逻辑修复 + 15s 提速版）\n\n## v3.0 三大核心修复（根治动作僵硬/诡异 + 镜头无逻辑 + 15s 30分钟耗时）\n1. **根治镜头逻辑混乱与动作不自然（一采左列）**：\n   - **旁路 `#53 H3_speed_slider`**：该 LoRA 仅修改唯一一层 `token_refiner.blocks.1.mlp.fc2 (r=128)`，与其它 `token_refiner` LoRA 叠挂会直接扭曲 Qwen3-VL 对运镜与动线的理解；\n   - **解除武打/修动拉锯**：`pika_h3_flex` 回调至 **`0.75`** 稳住人体几何，`H3_Combat_V2` 降至 **`0.25`**（消除 `0.70` 强劫持甩镜），`Motion_Repair_V2` 降至 **`0.25`**；\n   - **一采 `6步` + 前半程 100% 稠密注意力**：`#27` 升至 `6步 (beta57)`、`#16 sol_max_sigma=0.65`，确保 15s 跨帧 3D 机位轴线与肢体惯性在稠密全局注意力下完整收敛后再切稀疏（仅多 ~40s）。\n2. **二采画质升级与精简（右列）**：\n   - 主力升级为 **`minimax_h3_sol_sharp_v2_9_action_stylekeep.safetensors @ 0.85`**；\n   - 默认旁路 `#15 H3_Combat_V2`（动作已由一采锁定，关闭可消微抖并减栈秩）。\n3. **15s 1080p 显存带宽与能效大提速（SeamKit v3.0）**：\n   - **`sol_dense_blocks = 48-49@0.35`**：仅末步 (`sigma≤0.35`) 开启双层稠密消缝，跳过前两步冗余 $O(S^2)$ 稠密计算（15s 省 ~60s）；\n   - **平滑头分组 `hc=10` + `out_merge=2/3` 合并残差写回**：残差 `x` (2.38 GiB) 显存读写由 14 趟降至 5~7 趟（**-50%~64%** 带宽），CUTLASS INT8 矩阵宽度翻倍，显著提升 GPU 有效功耗比；\n   - **QR-Core (GPU加速+缓存) + Rotated-INT8**：多 LoRA 旁路自动正交坍缩至 `R≤64` 并在旋转域直读 INT8 激活。\n\n## 15s 极致省时两档选择\n- **档 A（原生 1080p 2步极速，~15 分钟）**：把 `#33 ManualSigmas` 改为 `0.82, 0.34, 0.0`（保留 `v2.9` 锐度，二采直接减 1/3 耗时）；\n- **档 B（1.30MP + RelayVSR x2 真 3K，~12–15 分钟）**：改用 `workflow_singlewin_selflora_13mp_vsr3k.json`，8GB 全程 `hc=4` 满血 TDP。"
+        "# H3 武戏动作增强 · 原生 1080p 直出（v3.0 动作镜头逻辑修复 + 15s 提速版）\n\n## v3.0 三大核心修复（根治动作僵硬/诡异 + 镜头无逻辑 + 15s 30分钟耗时）\n1. **根治镜头逻辑混乱与动作不自然（一采左列）**：\n   - **旁路 `#53 H3_speed_slider`**：该 LoRA 仅修改唯一一层 `token_refiner.blocks.1.mlp.fc2 (r=128)`，与其它 `token_refiner` LoRA 叠挂会直接扭曲 Qwen3-VL 对运镜与动线的理解；\n   - **解除武打/修动拉锯**：`pika_h3_flex` 回调至 **`0.75`** 稳住人体几何，`H3_Combat_V2` 降至 **`0.25`**（消除 `0.70` 强劫持甩镜），`Motion_Repair_V2` 降至 **`0.25`**；\n   - **一采 `6步` + 前半程 100% 稠密注意力**：`#27` 升至 `6步 (beta57)`、`#16 sol_max_sigma=0.65`，确保 15s 跨帧 3D 机位轴线与肢体惯性在稠密全局注意力下完整收敛后再切稀疏（仅多 ~40s）。\n2. **二采画质升级与精简（右列）**：\n   - 主力升级为 **`minimax_h3_sol_sharp_v2_9_action_stylekeep.safetensors @ 0.85`**；\n   - 默认旁路 `#15 H3_Combat_V2`（动作已由一采锁定，关闭可消微抖并减栈秩）。\n3. **15s 1080p 显存带宽与能效大提速（SeamKit v3.0）**：\n   - **`sol_dense_blocks = 48-49@0.35`**：仅末步 (`sigma≤0.35`) 开启双层稠密消缝，跳过前两步冗余 $O(S^2)$ 稠密计算（15s 省 ~60s）；\n   - **平滑头分组 `hc=10` + `out_merge=2/3` 合并残差写回**：残差 `x` (2.38 GiB) 显存读写由 14 趟降至 5~7 趟（**-50%~64%** 带宽），CUTLASS INT8 矩阵宽度翻倍，显著提升 GPU 有效功耗比；\n   - **QR-Core (GPU加速+缓存) + Rotated-INT8**：多 LoRA 旁路自动正交坍缩至 `R≤64` 并在旋转域直读 INT8 激活。\n\n## 15s 极致省时两档选择\n- **档 A（原生 1080p 2步极速，~15 分钟）**：把 `#33 ManualSigmas` 改为 `0.82, 0.34, 0.0`（保留 `v2.9` 锐度，二采直接减 1/3 耗时）；\n- **档 B（1.30MP + RelayVSR x2 真 3K，~12–15 分钟）**：改用 `workflow_singlewin_selflora_13mp_vsr3k.json`，8GB 全程 `hc=4` 满血 TDP。\n\n## v3.3 SM89 双引擎与峰度小主体保护升级（8GB 4060 满血加速 + 远景小脸防糊）\n- **SM89 独立双引擎注意力 + Track A2 + 1-GEMM QKV + 全寄存器融合 ConvRot-256**：`#16 / #18` 全部升级为 35 槽位 `accel=fast` + `sm89_attn_engine=auto`（SM89 自动走 `fp8_pv` 双 DLL，缺编译器无损回退原版）+ `sm89_l2_token_chunk=auto` (`16384→2048`)；\n- **2D 单帧 Morton + 零显存峰度小主体守卫（`qguard=0.10/0.12`）**：消除 3D 立方块推镜涂抹与旧版中层盲区，保护远景人脸/精细文字；二采末步（`σ<0.35`）自动收紧 `tau` 并补齐 `48-49` 稠密尾层；\n- **Sol-VAE 防 OOM 锁死（`#36`）**：已由 `630000/0` 调优为 `max_sol_tokens=420000, max_chunk_latents=40, overlap_blocks=3`（5s 自动整段、10s/15s 自动安全分块零 OOM）；\n- **RelayVSR 超分甜蜜点**：若含流式超分节点，默认 `detail=0.30`（彻底避免 `0.50` 导致的下巴黑边振铃与小脸发硬）。"
       ],
       "widgets_values_named": {
-        "text": "# H3 武戏动作增强 · 原生 1080p 直出（v3.0 动作镜头逻辑修复 + 15s 提速版）\n\n## v3.0 三大核心修复（根治动作僵硬/诡异 + 镜头无逻辑 + 15s 30分钟耗时）\n1. **根治镜头逻辑混乱与动作不自然（一采左列）**：\n   - **旁路 `#53 H3_speed_slider`**：该 LoRA 仅修改唯一一层 `token_refiner.blocks.1.mlp.fc2 (r=128)`，与其它 `token_refiner` LoRA 叠挂会直接扭曲 Qwen3-VL 对运镜与动线的理解；\n   - **解除武打/修动拉锯**：`pika_h3_flex` 回调至 **`0.75`** 稳住人体几何，`H3_Combat_V2` 降至 **`0.25`**（消除 `0.70` 强劫持甩镜），`Motion_Repair_V2` 降至 **`0.25`**；\n   - **一采 `6步` + 前半程 100% 稠密注意力**：`#27` 升至 `6步 (beta57)`、`#16 sol_max_sigma=0.65`，确保 15s 跨帧 3D 机位轴线与肢体惯性在稠密全局注意力下完整收敛后再切稀疏（仅多 ~40s）。\n2. **二采画质升级与精简（右列）**：\n   - 主力升级为 **`minimax_h3_sol_sharp_v2_9_action_stylekeep.safetensors @ 0.85`**；\n   - 默认旁路 `#15 H3_Combat_V2`（动作已由一采锁定，关闭可消微抖并减栈秩）。\n3. **15s 1080p 显存带宽与能效大提速（SeamKit v3.0）**：\n   - **`sol_dense_blocks = 48-49@0.35`**：仅末步 (`sigma≤0.35`) 开启双层稠密消缝，跳过前两步冗余 $O(S^2)$ 稠密计算（15s 省 ~60s）；\n   - **平滑头分组 `hc=10` + `out_merge=2/3` 合并残差写回**：残差 `x` (2.38 GiB) 显存读写由 14 趟降至 5~7 趟（**-50%~64%** 带宽），CUTLASS INT8 矩阵宽度翻倍，显著提升 GPU 有效功耗比；\n   - **QR-Core (GPU加速+缓存) + Rotated-INT8**：多 LoRA 旁路自动正交坍缩至 `R≤64` 并在旋转域直读 INT8 激活。\n\n## 15s 极致省时两档选择\n- **档 A（原生 1080p 2步极速，~15 分钟）**：把 `#33 ManualSigmas` 改为 `0.82, 0.34, 0.0`（保留 `v2.9` 锐度，二采直接减 1/3 耗时）；\n- **档 B（1.30MP + RelayVSR x2 真 3K，~12–15 分钟）**：改用 `workflow_singlewin_selflora_13mp_vsr3k.json`，8GB 全程 `hc=4` 满血 TDP。"
+        "text": "# H3 武戏动作增强 · 原生 1080p 直出（v3.0 动作镜头逻辑修复 + 15s 提速版）\n\n## v3.0 三大核心修复（根治动作僵硬/诡异 + 镜头无逻辑 + 15s 30分钟耗时）\n1. **根治镜头逻辑混乱与动作不自然（一采左列）**：\n   - **旁路 `#53 H3_speed_slider`**：该 LoRA 仅修改唯一一层 `token_refiner.blocks.1.mlp.fc2 (r=128)`，与其它 `token_refiner` LoRA 叠挂会直接扭曲 Qwen3-VL 对运镜与动线的理解；\n   - **解除武打/修动拉锯**：`pika_h3_flex` 回调至 **`0.75`** 稳住人体几何，`H3_Combat_V2` 降至 **`0.25`**（消除 `0.70` 强劫持甩镜），`Motion_Repair_V2` 降至 **`0.25`**；\n   - **一采 `6步` + 前半程 100% 稠密注意力**：`#27` 升至 `6步 (beta57)`、`#16 sol_max_sigma=0.65`，确保 15s 跨帧 3D 机位轴线与肢体惯性在稠密全局注意力下完整收敛后再切稀疏（仅多 ~40s）。\n2. **二采画质升级与精简（右列）**：\n   - 主力升级为 **`minimax_h3_sol_sharp_v2_9_action_stylekeep.safetensors @ 0.85`**；\n   - 默认旁路 `#15 H3_Combat_V2`（动作已由一采锁定，关闭可消微抖并减栈秩）。\n3. **15s 1080p 显存带宽与能效大提速（SeamKit v3.0）**：\n   - **`sol_dense_blocks = 48-49@0.35`**：仅末步 (`sigma≤0.35`) 开启双层稠密消缝，跳过前两步冗余 $O(S^2)$ 稠密计算（15s 省 ~60s）；\n   - **平滑头分组 `hc=10` + `out_merge=2/3` 合并残差写回**：残差 `x` (2.38 GiB) 显存读写由 14 趟降至 5~7 趟（**-50%~64%** 带宽），CUTLASS INT8 矩阵宽度翻倍，显著提升 GPU 有效功耗比；\n   - **QR-Core (GPU加速+缓存) + Rotated-INT8**：多 LoRA 旁路自动正交坍缩至 `R≤64` 并在旋转域直读 INT8 激活。\n\n## 15s 极致省时两档选择\n- **档 A（原生 1080p 2步极速，~15 分钟）**：把 `#33 ManualSigmas` 改为 `0.82, 0.34, 0.0`（保留 `v2.9` 锐度，二采直接减 1/3 耗时）；\n- **档 B（1.30MP + RelayVSR x2 真 3K，~12–15 分钟）**：改用 `workflow_singlewin_selflora_13mp_vsr3k.json`，8GB 全程 `hc=4` 满血 TDP。\n\n## v3.3 SM89 双引擎与峰度小主体保护升级（8GB 4060 满血加速 + 远景小脸防糊）\n- **SM89 独立双引擎注意力 + Track A2 + 1-GEMM QKV + 全寄存器融合 ConvRot-256**：`#16 / #18` 全部升级为 35 槽位 `accel=fast` + `sm89_attn_engine=auto`（SM89 自动走 `fp8_pv` 双 DLL，缺编译器无损回退原版）+ `sm89_l2_token_chunk=auto` (`16384→2048`)；\n- **2D 单帧 Morton + 零显存峰度小主体守卫（`qguard=0.10/0.12`）**：消除 3D 立方块推镜涂抹与旧版中层盲区，保护远景人脸/精细文字；二采末步（`σ<0.35`）自动收紧 `tau` 并补齐 `48-49` 稠密尾层；\n- **Sol-VAE 防 OOM 锁死（`#36`）**：已由 `630000/0` 调优为 `max_sol_tokens=420000, max_chunk_latents=40, overlap_blocks=3`（5s 自动整段、10s/15s 自动安全分块零 OOM）；\n- **RelayVSR 超分甜蜜点**：若含流式超分节点，默认 `detail=0.30`（彻底避免 `0.50` 导致的下巴黑边振铃与小脸发硬）。"
       },
       "color": "#1b263b",
       "bgcolor": "#0d1b2a"
@@ -788,7 +788,6 @@
           "link": 78
         },
         {
-          "localized_name": "head_chunks",
           "name": "head_chunks",
           "type": "INT",
           "widget": {
@@ -797,7 +796,6 @@
           "link": null
         },
         {
-          "localized_name": "out_proj_mode",
           "name": "out_proj_mode",
           "type": "COMBO",
           "widget": {
@@ -806,7 +804,6 @@
           "link": null
         },
         {
-          "localized_name": "token_chunk_size",
           "name": "token_chunk_size",
           "type": "INT",
           "widget": {
@@ -815,7 +812,6 @@
           "link": null
         },
         {
-          "localized_name": "chunk_io_layers",
           "name": "chunk_io_layers",
           "type": "BOOLEAN",
           "widget": {
@@ -824,7 +820,6 @@
           "link": null
         },
         {
-          "localized_name": "attention_mode",
           "name": "attention_mode",
           "type": "COMBO",
           "widget": {
@@ -833,7 +828,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_tau",
           "name": "sol_tau",
           "type": "FLOAT",
           "widget": {
@@ -842,7 +836,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_token_aug",
           "name": "sol_token_aug",
           "type": "INT",
           "widget": {
@@ -851,7 +844,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_topk_ratio",
           "name": "sol_topk_ratio",
           "type": "FLOAT",
           "widget": {
@@ -860,7 +852,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_sink_mode",
           "name": "sol_sink_mode",
           "type": "COMBO",
           "widget": {
@@ -869,7 +860,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_min_tokens",
           "name": "sol_min_tokens",
           "type": "INT",
           "widget": {
@@ -878,7 +868,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_dense_blocks",
           "name": "sol_dense_blocks",
           "type": "STRING",
           "widget": {
@@ -887,7 +876,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_max_sigma",
           "name": "sol_max_sigma",
           "type": "FLOAT",
           "widget": {
@@ -896,7 +884,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_min_sigma",
           "name": "sol_min_sigma",
           "type": "FLOAT",
           "widget": {
@@ -905,9 +892,7 @@
           "link": null
         },
         {
-          "localized_name": "rope_hf_scale",
           "name": "rope_hf_scale",
-          "shape": 7,
           "type": "FLOAT",
           "widget": {
             "name": "rope_hf_scale"
@@ -915,9 +900,7 @@
           "link": null
         },
         {
-          "localized_name": "attn_temp_scale",
           "name": "attn_temp_scale",
-          "shape": 7,
           "type": "FLOAT",
           "widget": {
             "name": "attn_temp_scale"
@@ -925,9 +908,7 @@
           "link": null
         },
         {
-          "localized_name": "sol_low_sigma_tau",
           "name": "sol_low_sigma_tau",
-          "shape": 7,
           "type": "FLOAT",
           "widget": {
             "name": "sol_low_sigma_tau"
@@ -935,12 +916,154 @@
           "link": null
         },
         {
-          "localized_name": "lora_fast_mode",
           "name": "lora_fast_mode",
-          "shape": 7,
           "type": "COMBO",
           "widget": {
             "name": "lora_fast_mode"
+          },
+          "link": null
+        },
+        {
+          "name": "seamkit_accel_profile",
+          "type": "COMBO",
+          "widget": {
+            "name": "seamkit_accel_profile"
+          },
+          "link": null
+        },
+        {
+          "name": "sol_layer_schedule",
+          "type": "COMBO",
+          "widget": {
+            "name": "sol_layer_schedule"
+          },
+          "link": null
+        },
+        {
+          "name": "route3_bg_stride",
+          "type": "INT",
+          "widget": {
+            "name": "route3_bg_stride"
+          },
+          "link": null
+        },
+        {
+          "name": "route3_max_sigma",
+          "type": "FLOAT",
+          "widget": {
+            "name": "route3_max_sigma"
+          },
+          "link": null
+        },
+        {
+          "name": "route3_key_bias_mode",
+          "type": "COMBO",
+          "widget": {
+            "name": "route3_key_bias_mode"
+          },
+          "link": null
+        },
+        {
+          "name": "sm89_l2_token_chunk",
+          "type": "COMBO",
+          "widget": {
+            "name": "sm89_l2_token_chunk"
+          },
+          "link": null
+        },
+        {
+          "name": "sol_step_profile",
+          "type": "COMBO",
+          "widget": {
+            "name": "sol_step_profile"
+          },
+          "link": null
+        },
+        {
+          "name": "sol_step_rules",
+          "type": "STRING",
+          "widget": {
+            "name": "sol_step_rules"
+          },
+          "link": null
+        },
+        {
+          "name": "quant_fast_path",
+          "type": "COMBO",
+          "widget": {
+            "name": "quant_fast_path"
+          },
+          "link": null
+        },
+        {
+          "name": "step_cache_mode",
+          "type": "COMBO",
+          "widget": {
+            "name": "step_cache_mode"
+          },
+          "link": null
+        },
+        {
+          "name": "step_cache_threshold",
+          "type": "FLOAT",
+          "widget": {
+            "name": "step_cache_threshold"
+          },
+          "link": null
+        },
+        {
+          "name": "step_cache_max_hits",
+          "type": "INT",
+          "widget": {
+            "name": "step_cache_max_hits"
+          },
+          "link": null
+        },
+        {
+          "name": "teacache_budget",
+          "type": "FLOAT",
+          "widget": {
+            "name": "teacache_budget"
+          },
+          "link": null
+        },
+        {
+          "name": "progressive_res_mode",
+          "type": "COMBO",
+          "widget": {
+            "name": "progressive_res_mode"
+          },
+          "link": null
+        },
+        {
+          "name": "progressive_switch_sigma",
+          "type": "FLOAT",
+          "widget": {
+            "name": "progressive_switch_sigma"
+          },
+          "link": null
+        },
+        {
+          "name": "sol_morton_curve",
+          "type": "COMBO",
+          "widget": {
+            "name": "sol_morton_curve"
+          },
+          "link": null
+        },
+        {
+          "name": "dense_attn_backend",
+          "type": "COMBO",
+          "widget": {
+            "name": "dense_attn_backend"
+          },
+          "link": null
+        },
+        {
+          "name": "sm89_attn_engine",
+          "type": "COMBO",
+          "widget": {
+            "name": "sm89_attn_engine"
           },
           "link": null
         }
@@ -969,17 +1092,34 @@
         "sol_attn_sparse",
         1.1,
         64,
-        0,
+        0.0,
         "exact_kv_and_rows",
         12288,
         "49@0.35",
         0.65,
-        0,
+        0.0,
         1.0,
         1.0,
-        0,
+        0.0,
         "auto",
-        "safe"
+        "fast",
+        "uniform",
+        1,
+        0.65,
+        "exact_only",
+        "auto",
+        "custom",
+        "0.0:sched=uniform,min_aug=64,sink_q=full,qguard=0.10",
+        "auto",
+        "off",
+        0.06,
+        2,
+        0.0,
+        "off",
+        0.9,
+        "2d_frame",
+        "sage_sm89_fp8",
+        "auto"
       ],
       "widgets_values_named": {
         "head_chunks": 0,
@@ -989,17 +1129,34 @@
         "attention_mode": "sol_attn_sparse",
         "sol_tau": 1.1,
         "sol_token_aug": 64,
-        "sol_topk_ratio": 0,
+        "sol_topk_ratio": 0.0,
         "sol_sink_mode": "exact_kv_and_rows",
         "sol_min_tokens": 12288,
         "sol_dense_blocks": "49@0.35",
         "sol_max_sigma": 0.65,
-        "sol_min_sigma": 0,
+        "sol_min_sigma": 0.0,
         "rope_hf_scale": 1.0,
         "attn_temp_scale": 1.0,
-        "sol_low_sigma_tau": 0,
+        "sol_low_sigma_tau": 0.0,
         "lora_fast_mode": "auto",
-        "seamkit_accel_profile": "safe"
+        "seamkit_accel_profile": "fast",
+        "sol_layer_schedule": "uniform",
+        "route3_bg_stride": 1,
+        "route3_max_sigma": 0.65,
+        "route3_key_bias_mode": "exact_only",
+        "sm89_l2_token_chunk": "auto",
+        "sol_step_profile": "custom",
+        "sol_step_rules": "0.0:sched=uniform,min_aug=64,sink_q=full,qguard=0.10",
+        "quant_fast_path": "auto",
+        "step_cache_mode": "off",
+        "step_cache_threshold": 0.06,
+        "step_cache_max_hits": 2,
+        "teacache_budget": 0.0,
+        "progressive_res_mode": "off",
+        "progressive_switch_sigma": 0.9,
+        "sol_morton_curve": "2d_frame",
+        "dense_attn_backend": "sage_sm89_fp8",
+        "sm89_attn_engine": "auto"
       },
       "color": "#233",
       "bgcolor": "#355"
@@ -1091,7 +1248,6 @@
           "link": 84
         },
         {
-          "localized_name": "head_chunks",
           "name": "head_chunks",
           "type": "INT",
           "widget": {
@@ -1100,7 +1256,6 @@
           "link": null
         },
         {
-          "localized_name": "out_proj_mode",
           "name": "out_proj_mode",
           "type": "COMBO",
           "widget": {
@@ -1109,7 +1264,6 @@
           "link": null
         },
         {
-          "localized_name": "token_chunk_size",
           "name": "token_chunk_size",
           "type": "INT",
           "widget": {
@@ -1118,7 +1272,6 @@
           "link": null
         },
         {
-          "localized_name": "chunk_io_layers",
           "name": "chunk_io_layers",
           "type": "BOOLEAN",
           "widget": {
@@ -1127,7 +1280,6 @@
           "link": null
         },
         {
-          "localized_name": "attention_mode",
           "name": "attention_mode",
           "type": "COMBO",
           "widget": {
@@ -1136,7 +1288,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_tau",
           "name": "sol_tau",
           "type": "FLOAT",
           "widget": {
@@ -1145,7 +1296,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_token_aug",
           "name": "sol_token_aug",
           "type": "INT",
           "widget": {
@@ -1154,7 +1304,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_topk_ratio",
           "name": "sol_topk_ratio",
           "type": "FLOAT",
           "widget": {
@@ -1163,7 +1312,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_sink_mode",
           "name": "sol_sink_mode",
           "type": "COMBO",
           "widget": {
@@ -1172,7 +1320,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_min_tokens",
           "name": "sol_min_tokens",
           "type": "INT",
           "widget": {
@@ -1181,7 +1328,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_dense_blocks",
           "name": "sol_dense_blocks",
           "type": "STRING",
           "widget": {
@@ -1190,7 +1336,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_max_sigma",
           "name": "sol_max_sigma",
           "type": "FLOAT",
           "widget": {
@@ -1199,7 +1344,6 @@
           "link": null
         },
         {
-          "localized_name": "sol_min_sigma",
           "name": "sol_min_sigma",
           "type": "FLOAT",
           "widget": {
@@ -1208,9 +1352,7 @@
           "link": null
         },
         {
-          "localized_name": "rope_hf_scale",
           "name": "rope_hf_scale",
-          "shape": 7,
           "type": "FLOAT",
           "widget": {
             "name": "rope_hf_scale"
@@ -1218,9 +1360,7 @@
           "link": null
         },
         {
-          "localized_name": "attn_temp_scale",
           "name": "attn_temp_scale",
-          "shape": 7,
           "type": "FLOAT",
           "widget": {
             "name": "attn_temp_scale"
@@ -1228,9 +1368,7 @@
           "link": null
         },
         {
-          "localized_name": "sol_low_sigma_tau",
           "name": "sol_low_sigma_tau",
-          "shape": 7,
           "type": "FLOAT",
           "widget": {
             "name": "sol_low_sigma_tau"
@@ -1238,12 +1376,154 @@
           "link": null
         },
         {
-          "localized_name": "lora_fast_mode",
           "name": "lora_fast_mode",
-          "shape": 7,
           "type": "COMBO",
           "widget": {
             "name": "lora_fast_mode"
+          },
+          "link": null
+        },
+        {
+          "name": "seamkit_accel_profile",
+          "type": "COMBO",
+          "widget": {
+            "name": "seamkit_accel_profile"
+          },
+          "link": null
+        },
+        {
+          "name": "sol_layer_schedule",
+          "type": "COMBO",
+          "widget": {
+            "name": "sol_layer_schedule"
+          },
+          "link": null
+        },
+        {
+          "name": "route3_bg_stride",
+          "type": "INT",
+          "widget": {
+            "name": "route3_bg_stride"
+          },
+          "link": null
+        },
+        {
+          "name": "route3_max_sigma",
+          "type": "FLOAT",
+          "widget": {
+            "name": "route3_max_sigma"
+          },
+          "link": null
+        },
+        {
+          "name": "route3_key_bias_mode",
+          "type": "COMBO",
+          "widget": {
+            "name": "route3_key_bias_mode"
+          },
+          "link": null
+        },
+        {
+          "name": "sm89_l2_token_chunk",
+          "type": "COMBO",
+          "widget": {
+            "name": "sm89_l2_token_chunk"
+          },
+          "link": null
+        },
+        {
+          "name": "sol_step_profile",
+          "type": "COMBO",
+          "widget": {
+            "name": "sol_step_profile"
+          },
+          "link": null
+        },
+        {
+          "name": "sol_step_rules",
+          "type": "STRING",
+          "widget": {
+            "name": "sol_step_rules"
+          },
+          "link": null
+        },
+        {
+          "name": "quant_fast_path",
+          "type": "COMBO",
+          "widget": {
+            "name": "quant_fast_path"
+          },
+          "link": null
+        },
+        {
+          "name": "step_cache_mode",
+          "type": "COMBO",
+          "widget": {
+            "name": "step_cache_mode"
+          },
+          "link": null
+        },
+        {
+          "name": "step_cache_threshold",
+          "type": "FLOAT",
+          "widget": {
+            "name": "step_cache_threshold"
+          },
+          "link": null
+        },
+        {
+          "name": "step_cache_max_hits",
+          "type": "INT",
+          "widget": {
+            "name": "step_cache_max_hits"
+          },
+          "link": null
+        },
+        {
+          "name": "teacache_budget",
+          "type": "FLOAT",
+          "widget": {
+            "name": "teacache_budget"
+          },
+          "link": null
+        },
+        {
+          "name": "progressive_res_mode",
+          "type": "COMBO",
+          "widget": {
+            "name": "progressive_res_mode"
+          },
+          "link": null
+        },
+        {
+          "name": "progressive_switch_sigma",
+          "type": "FLOAT",
+          "widget": {
+            "name": "progressive_switch_sigma"
+          },
+          "link": null
+        },
+        {
+          "name": "sol_morton_curve",
+          "type": "COMBO",
+          "widget": {
+            "name": "sol_morton_curve"
+          },
+          "link": null
+        },
+        {
+          "name": "dense_attn_backend",
+          "type": "COMBO",
+          "widget": {
+            "name": "dense_attn_backend"
+          },
+          "link": null
+        },
+        {
+          "name": "sm89_attn_engine",
+          "type": "COMBO",
+          "widget": {
+            "name": "sm89_attn_engine"
           },
           "link": null
         }
@@ -1272,17 +1552,34 @@
         "sol_attn_sparse",
         1.35,
         64,
-        0,
+        0.0,
         "exact_kv_and_rows",
         12288,
         "48-49@0.35",
         0.95,
-        0,
+        0.0,
         1.2,
         1.0,
-        0,
+        0.0,
         "auto",
-        "safe"
+        "fast",
+        "uniform",
+        1,
+        0.65,
+        "exact_only",
+        "auto",
+        "custom",
+        "0.35:sched=uniform,min_aug=64,sink_q=full,qguard=0.10; 0.0:dtau=-0.20,tau_min=1.00,min_aug=64,sched=uniform,dense=48-49,sink_q=full,qguard=0.12",
+        "auto",
+        "off",
+        0.06,
+        2,
+        0.0,
+        "off",
+        0.9,
+        "2d_frame",
+        "sage_sm89_fp8",
+        "auto"
       ],
       "widgets_values_named": {
         "head_chunks": 0,
@@ -1292,17 +1589,34 @@
         "attention_mode": "sol_attn_sparse",
         "sol_tau": 1.35,
         "sol_token_aug": 64,
-        "sol_topk_ratio": 0,
+        "sol_topk_ratio": 0.0,
         "sol_sink_mode": "exact_kv_and_rows",
         "sol_min_tokens": 12288,
         "sol_dense_blocks": "48-49@0.35",
         "sol_max_sigma": 0.95,
-        "sol_min_sigma": 0,
+        "sol_min_sigma": 0.0,
         "rope_hf_scale": 1.2,
         "attn_temp_scale": 1.0,
-        "sol_low_sigma_tau": 0,
+        "sol_low_sigma_tau": 0.0,
         "lora_fast_mode": "auto",
-        "seamkit_accel_profile": "safe"
+        "seamkit_accel_profile": "fast",
+        "sol_layer_schedule": "uniform",
+        "route3_bg_stride": 1,
+        "route3_max_sigma": 0.65,
+        "route3_key_bias_mode": "exact_only",
+        "sm89_l2_token_chunk": "auto",
+        "sol_step_profile": "custom",
+        "sol_step_rules": "0.35:sched=uniform,min_aug=64,sink_q=full,qguard=0.10; 0.0:dtau=-0.20,tau_min=1.00,min_aug=64,sched=uniform,dense=48-49,sink_q=full,qguard=0.12",
+        "quant_fast_path": "auto",
+        "step_cache_mode": "off",
+        "step_cache_threshold": 0.06,
+        "step_cache_max_hits": 2,
+        "teacache_budget": 0.0,
+        "progressive_res_mode": "off",
+        "progressive_switch_sigma": 0.9,
+        "sol_morton_curve": "2d_frame",
+        "dense_attn_backend": "sage_sm89_fp8",
+        "sm89_attn_engine": "auto"
       },
       "color": "#233",
       "bgcolor": "#355"
@@ -2127,7 +2441,7 @@
         960,
         544,
         243,
-        "Ref2VA — 参考生音视频",
+        "Ref2VA",
         "native",
         1,
         false,
@@ -2142,7 +2456,7 @@
         "width": 960,
         "height": 544,
         "length": 243,
-        "task_type": "Ref2VA — 参考生音视频",
+        "task_type": "Ref2VA",
         "audio_mode": "native",
         "audio_denoise_strength": 1,
         "add_source_as_reference": false,
@@ -2833,7 +3147,7 @@
         1920,
         1088,
         243,
-        "Ref2VA — 参考生音视频",
+        "Ref2VA",
         "native",
         1,
         false,
@@ -2848,7 +3162,7 @@
         "width": 1920,
         "height": 1088,
         "length": 243,
-        "task_type": "Ref2VA — 参考生音视频",
+        "task_type": "Ref2VA",
         "audio_mode": "native",
         "audio_denoise_strength": 1,
         "add_source_as_reference": false,
@@ -3286,13 +3600,13 @@
         "Node name for S&R": "MiniMaxH3SafeAVDecode"
       },
       "widgets_values": [
-        630000,
-        0,
+        420000,
+        40,
         3
       ],
       "widgets_values_named": {
-        "max_sol_tokens": 630000,
-        "max_chunk_latents": 0,
+        "max_sol_tokens": 420000,
+        "max_chunk_latents": 40,
         "overlap_blocks": 3
       },
       "color": "#233",

@@ -203,17 +203,20 @@ def stats_signature(
 
 @dataclass(frozen=True)
 class HeadSliceKey:
-    """Head-group-agnostic cache key `(block_idx, head_start, head_count)`.
+    """Head-group-agnostic cache key `(block_idx, head_start, head_count[, v_tag])`.
 
-    `StreamStatsCache` stores one per-block `[H, 128]` `(kmean, vscale)` buffer and slices
-    `[head_start : head_start + head_count]` on lookup. If `head_chunks` changes between
-    steps (e.g. `hc=3 [20,20,16]` on Step 2 -> `hc=4 [14,14,14,14]` on Step 3), every head
-    range STILL hits warm stats in 1 producer pass with zero bootstrap thrashing.
+    `StreamStatsCache` stores one per-block `[H, 128]` `(kmean, vscale)` buffer per
+    `(block_idx, v_tag)` and slices `[head_start : head_start + head_count]` on lookup.
+    If `head_chunks` changes between steps (e.g. `hc=3 [20,20,16]` on Step 2 ->
+    `hc=4 [14,14,14,14]` on Step 3), every head range STILL hits warm stats in 1 producer
+    pass with zero bootstrap thrashing. `v_tag` isolates incompatible `vscale` units
+    (e.g. SM89 `fp8_pv` `amax/2.25` vs `native_int8` / stock `amax/127`).
     """
 
     block_idx: int
     head_start: int
     head_count: int
+    v_tag: str = ""
 
 
 class StreamStatsCache:
@@ -275,7 +278,8 @@ class StreamStatsCache:
     def get(self, key) -> tuple[torch.Tensor, torch.Tensor] | None:
         slot = self._slots.get(self._active_sig)
         if isinstance(key, HeadSliceKey):
-            entry = slot["heads"].get(int(key.block_idx)) if slot is not None else None
+            hkey = (int(key.block_idx), str(key.v_tag))
+            entry = slot["heads"].get(hkey) if slot is not None else None
             hs = int(key.head_start)
             he = hs + int(key.head_count)
             if (
@@ -302,12 +306,12 @@ class StreamStatsCache:
             return
         if isinstance(key, HeadSliceKey):
             slot = self._active_slot()
-            bidx = int(key.block_idx)
+            hkey = (int(key.block_idx), str(key.v_tag))
             hs = int(key.head_start)
             g = int(kmean.shape[0])
             d = int(kmean.shape[1])
             he = hs + g
-            entry = slot["heads"].get(bidx)
+            entry = slot["heads"].get(hkey)
             if (
                 entry is None
                 or entry["km"].shape[1] != d
@@ -319,7 +323,7 @@ class StreamStatsCache:
                 vsc_buf = torch.empty((he, d), dtype=vscale.dtype, device=vscale.device)
                 valid = [False] * he
                 entry = {"km": km_buf, "vsc": vsc_buf, "valid": valid}
-                slot["heads"][bidx] = entry
+                slot["heads"][hkey] = entry
             elif he > entry["km"].shape[0]:
                 old_h = int(entry["km"].shape[0])
                 km_new = torch.empty((he, d), dtype=kmean.dtype, device=kmean.device)
@@ -415,6 +419,8 @@ def run_morton_chunked_sol_attn(
     pass_counter: dict | None = None,
     rope_already_permuted: bool = False,
     defer_inv_perm: bool = False,
+    sm89_attn_engine: str = "off",
+    q_outlier_guard: float = 0.0,
 ) -> torch.Tensor:
     """Run one head group through `sol_attn_chunked` without materialising Q/K/V.
 
@@ -426,12 +432,15 @@ def run_morton_chunked_sol_attn(
     a block reuses one permuted rotation table across all `hc` head groups so `comfy_kitchen`'s
     single-entry `_ROPE_FAB_CACHE` hits on groups `1..hc-1`).
 
+    When ``sm89_attn_engine`` is ``"auto"``, ``"fp8_pv"``, or ``"native_int8"`` and the
+    standalone SM89 ``sm89_sol_ops`` DLL is available, dispatches to
+    ``sm89_sol_ops.sm89_sol_attn_chunked`` (with automatic `vscale` cache-slot isolation
+    between `fp8_pv` and `native_int8`/stock). Otherwise uses stock ``comfy_kitchen``.
+
     Returns the output **already inverse-permuted** back to base order, unless
     ``defer_inv_perm=True`` (in which case the caller fuses inverse permutation into
     downstream `out_proj` ConvRot quantization).
     """
-    import comfy_kitchen.backends.cuda as cuda_backend
-
     t = int(t)
     h = int(h)
     chunk = max(64, (int(chunk_tokens) // 64) * 64)
@@ -442,7 +451,34 @@ def run_morton_chunked_sol_attn(
     else:
         rope_src = _gather_rope_rows(rope_freqs, row_perm, t)
 
-    cached = stats_cache.get(stats_key) if (stats_cache is not None and stats_key is not None) else None
+    eng_req = str(sm89_attn_engine or "off").strip().lower()
+    use_sm89_sol = False
+    chosen_sm89_eng = "off"
+    _sm89_sol_mod = None
+    if eng_req != "off":
+        try:
+            from . import sm89_sol_ops as _sm89_sol_mod  # type: ignore[no-redef]
+        except Exception:
+            try:
+                import seamkit_ext.sm89_sol_ops as _sm89_sol_mod  # type: ignore[no-redef]
+            except Exception:
+                _sm89_sol_mod = None
+        if _sm89_sol_mod is not None and _sm89_sol_mod.is_available():
+            chosen_sm89_eng = _sm89_sol_mod.resolve_engine(eng_req)
+            use_sm89_sol = chosen_sm89_eng in ("fp8_pv", "native_int8")
+
+    # Isolate `vscale` cache slots when `fp8_pv` (`amax/2.25`) is active vs INT8 (`amax/127`).
+    v_tag = "fp8_pv" if (use_sm89_sol and chosen_sm89_eng == "fp8_pv") else ""
+    eff_stats_key = stats_key
+    if v_tag and stats_key is not None:
+        if isinstance(stats_key, HeadSliceKey):
+            eff_stats_key = HeadSliceKey(
+                stats_key.block_idx, stats_key.head_start, stats_key.head_count, v_tag=v_tag
+            )
+        else:
+            eff_stats_key = (stats_key, v_tag)
+
+    cached = stats_cache.get(eff_stats_key) if (stats_cache is not None and eff_stats_key is not None) else None
     kmean = cached[0] if cached is not None else None
     vscale = cached[1] if cached is not None else None
 
@@ -465,26 +501,49 @@ def run_morton_chunked_sol_attn(
                 )
             yield block
 
-    out, km_next, vsc_next = cuda_backend.sol_attn_chunked(
-        _factory,
-        t,
-        h,
-        rope_src,
-        qk_norm_weights,
-        kmean=kmean,
-        vscale=vscale,
-        tau=float(tau),
-        topk_ratio=float(topk_ratio),
-        scale=scale,
-        sink_blocks=None if sink_blocks is None else list(sink_blocks),
-        sink_q=None if sink_q is None else list(sink_q),
-        rope_eps=float(rope_eps),
-        tail=bool(tail),
-        token_aug=int(token_aug),
-    )
+    if use_sm89_sol and _sm89_sol_mod is not None:
+        out, km_next, vsc_next = _sm89_sol_mod.sm89_sol_attn_chunked(
+            _factory,
+            t,
+            h,
+            rope_src,
+            qk_norm_weights,
+            kmean=kmean,
+            vscale=vscale,
+            tau=float(tau),
+            topk_ratio=float(topk_ratio),
+            scale=scale,
+            sink_blocks=None if sink_blocks is None else list(sink_blocks),
+            sink_q=None if sink_q is None else list(sink_q),
+            rope_eps=float(rope_eps),
+            tail=bool(tail),
+            token_aug=int(token_aug),
+            engine=chosen_sm89_eng,
+            q_outlier_guard=float(q_outlier_guard),
+        )
+    else:
+        import comfy_kitchen.backends.cuda as cuda_backend
 
-    if stats_cache is not None and stats_key is not None:
-        stats_cache.put(stats_key, km_next, vsc_next)
+        out, km_next, vsc_next = cuda_backend.sol_attn_chunked(
+            _factory,
+            t,
+            h,
+            rope_src,
+            qk_norm_weights,
+            kmean=kmean,
+            vscale=vscale,
+            tau=float(tau),
+            topk_ratio=float(topk_ratio),
+            scale=scale,
+            sink_blocks=None if sink_blocks is None else list(sink_blocks),
+            sink_q=None if sink_q is None else list(sink_q),
+            rope_eps=float(rope_eps),
+            tail=bool(tail),
+            token_aug=int(token_aug),
+        )
+
+    if stats_cache is not None and eff_stats_key is not None:
+        stats_cache.put(eff_stats_key, km_next, vsc_next)
 
     if not defer_inv_perm and inv_perm is not None and int(vb) > int(va):
         _permute_nhd_span_inplace(out, int(va), int(vb), inv_perm)

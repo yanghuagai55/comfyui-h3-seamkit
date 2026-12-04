@@ -562,13 +562,20 @@ def test_splitstream_forward_reaches_chunked_sol_attn():
         ts = torch.tensor([540.0], device=dev)
         seen = []
         real_sol = cs._ck.sol_attn
+        real_sm89_sol = cs._seamkit_sm89_sol.sm89_sol_attn
 
         def capture(q, k, v, **kwargs):
             assert getattr(model.blocks[0].attn.forward, "_is_chunked_sage_attn", False)
             seen.append((q.shape[1], kwargs))
             return real_sol(q, k, v, **kwargs)
 
+        def capture_sm89(q, k, v, **kwargs):
+            assert getattr(model.blocks[0].attn.forward, "_is_chunked_sage_attn", False)
+            seen.append((q.shape[1], kwargs))
+            return real_sm89_sol(q, k, v, **kwargs)
+
         with patch.object(cs._ck, "sol_attn", side_effect=capture), \
+             patch.object(cs._seamkit_sm89_sol, "sm89_sol_attn", side_effect=capture_sm89), \
              patch.object(cs, "_build_split_band_rope_scale", wraps=cs._build_split_band_rope_scale) as rope, \
              patch.object(engine, "beta_attention", side_effect=AssertionError("legacy beta override")):
             out, plan, _ = engine.splitstream_forward(

@@ -63,6 +63,7 @@ from .route3.nodes import (
     MiniMaxH3Route3AutoMask,
     MiniMaxH3Route3Probe,
 )
+from .seamkit_ext.const_ode_sampler import MiniMaxH3Const2MSampler
 
 __all__ = ["comfy_entrypoint"]
 
@@ -91,6 +92,7 @@ class H3HardCutExtension(ComfyExtension):
             MiniMaxH3Route3Apply,
             MiniMaxH3Route3Assemble,
             MiniMaxH3Route3Probe,
+            MiniMaxH3Const2MSampler,
         ]
 
 

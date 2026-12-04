@@ -41,6 +41,7 @@ STEP_PROFILES: tuple[str, ...] = (
     "singlepass_15_fast",
     "singlepass_15_kernel_fast",
     "singlepass_15_kernel_safe",
+    "singlepass_12_const_safe",
     "custom",
 )
 
@@ -48,7 +49,7 @@ STEP_PROFILES: tuple[str, ...] = (
 #: range and therefore govern sparsity directly without being prematurely clipped by legacy
 #: `sol_max_sigma` / `sol_min_sigma` bounds.
 SELF_GOVERNING_PROFILES: frozenset[str] = frozenset(
-    ("singlepass_15_kernel_fast", "singlepass_15_kernel_safe")
+    ("singlepass_15_kernel_fast", "singlepass_15_kernel_safe", "singlepass_12_const_safe")
 )
 
 _VALID_SCHEDULES = frozenset(("uniform", "u_shape_balanced", "u_shape_fast"))
@@ -71,6 +72,7 @@ class StepRule:
     extra_dense_spec: str = ""           # additional dense blocks spec (e.g. "48-49")
     a3_enabled: bool | None = None       # True / False / None (keep base)
     sink_q_mode: str | None = None       # "audio_only" | "full" | "off" | None (keep base)
+    q_outlier_guard: float = 0.0         # SM89 kurtosis small-subject exact-row fraction (0=off)
 
 
 @dataclass(frozen=True)
@@ -86,6 +88,7 @@ class StepDecision:
     rule_label: str = ""
     sink_q_mode: str | None = None
     explicit_sparse: bool = False
+    q_outlier_guard: float = 0.0
 
 
 _PRESET_RULES: dict[str, tuple[StepRule, ...]] = {
@@ -223,50 +226,121 @@ _PRESET_RULES: dict[str, tuple[StepRule, ...]] = {
         ),
     ),
     "singlepass_15_kernel_safe": (
-        # Conservative 3D-Morton single-pass 15-step preset (2C-保守):
-        # Steps 0-1 (σ>=0.990): keep both opening composition steps 100% dense
+        # Structure-safe 3D-Morton single-pass 15-step preset (Plan B — recommended default):
+        # Steps 0-1 (σ>=0.990): keep BOTH opening composition steps 100% dense
+        #   so global straight lines / background architecture never crack.
         StepRule(
             sigma_ge=0.990,
             mode="dense",
             a3_enabled=False,
         ),
-        # Steps 2-4 (0.960<=σ<0.990)
+        # Steps 2-4 (0.960<=σ<0.990): uniform tight lock (ALL 50 layers keep aug=64 so
+        #   parallel vertical fence/railing bars never blur or fuse) + full prefix sink_q.
         StepRule(
             sigma_ge=0.960,
             mode="sparse",
             tau=1.15,
             token_aug=64,
-            layer_schedule="u_shape_balanced",
-            sink_q_mode="audio_only",
+            layer_schedule="uniform",
+            sink_q_mode="full",
+            q_outlier_guard=0.08,
         ),
-        # Steps 5-11 (0.760<=σ<0.960)
+        # Steps 5-11 (0.760<=σ<0.960): uniform aug=64 + kurtosis outlier guard (no aug=0 blind spot)
         StepRule(
             sigma_ge=0.760,
             mode="sparse",
-            tau=1.35,
+            tau=1.25,
             token_aug=64,
-            layer_schedule="u_shape_balanced",
-            sink_q_mode="audio_only",
+            layer_schedule="uniform",
+            sink_q_mode="full",
+            q_outlier_guard=0.08,
         ),
-        # Steps 12-13 (0.550<=σ<0.760)
+        # Steps 12-13 (0.550<=σ<0.760): uniform tight refinement + dense edge/tail
         StepRule(
             sigma_ge=0.550,
             mode="sparse",
-            tau=1.05,
+            tau=1.00,
             token_aug=64,
             layer_schedule="uniform",
             extra_dense_spec="0-1,48-49",
-            sink_q_mode="audio_only",
+            sink_q_mode="full",
+            q_outlier_guard=0.10,
         ),
-        # Step 14 (σ<0.550): replace only the final dense step with high-recall sparse
+        # Step 14 (σ<0.550): 100% dense final refinement (locks fine wires/seams, aligns with T1/T2)
+        StepRule(
+            sigma_ge=0.0,
+            mode="dense",
+            a3_enabled=False,
+        ),
+    ),
+    "singlepass_12_const_safe": (
+        # Architecture-native Top-1 preset calibrated for 11-12 step `beta(0.6,0.6)` + `CONST-2M` ODE
+        # (ZERO TeaCache, 2d_frame Morton, full prefix sink_q, uniform aug>=64 with ZERO aug=0
+        #  blind spot, plus SM89 kurtosis small-subject guard for distant faces & fine calligraphy):
+        # Step 0 (σ>=0.999, exact σ=1.0): 100% dense to lock global composition & perspective
+        StepRule(
+            sigma_ge=0.999,
+            mode="dense",
+            a3_enabled=False,
+        ),
+        # Step 1 (0.994<=σ<0.999, e.g. β12 σ=0.9975 / β11 σ=0.9971):
+        #   Boundary Dense (blocks 0-3, 46-49) + high-recall uniform Sol (tau=1.00, aug=128)
+        StepRule(
+            sigma_ge=0.994,
+            mode="sparse",
+            tau=1.00,
+            token_aug=128,
+            layer_schedule="uniform",
+            extra_dense_spec="0-3,46-49",
+            sink_q_mode="full",
+            q_outlier_guard=0.10,
+        ),
+        # Steps 2-4 (0.960<=σ<0.994, e.g. β12 σ=0.9917/0.9825/0.9694):
+        #   uniform tight geometry lock (ALL 50 layers keep aug=64 + kurtosis guard)
+        StepRule(
+            sigma_ge=0.960,
+            mode="sparse",
+            tau=1.10,
+            token_aug=64,
+            layer_schedule="uniform",
+            sink_q_mode="full",
+            q_outlier_guard=0.10,
+        ),
+        # Steps 5-8 (0.780<=σ<0.960, e.g. β12 σ=0.9504/0.9234/0.8830/0.8206):
+        #   uniform mid-noise window (removed u_shape_balanced aug=0 blind spot so distant faces
+        #   and small text keep full token_aug=64 + SM89 kurtosis small-subject protection)
+        StepRule(
+            sigma_ge=0.780,
+            mode="sparse",
+            tau=1.20,
+            token_aug=64,
+            layer_schedule="uniform",
+            sink_q_mode="full",
+            q_outlier_guard=0.10,
+        ),
+        # Steps 9-10 (0.400<=σ<0.780, e.g. β12 σ=0.7207/0.5487):
+        #   uniform low-noise refinement + dense edge/tail blocks + kurtosis guard
+        StepRule(
+            sigma_ge=0.400,
+            mode="sparse",
+            tau=1.00,
+            token_aug=64,
+            layer_schedule="uniform",
+            extra_dense_spec="0-3,46-49",
+            sink_q_mode="full",
+            q_outlier_guard=0.10,
+        ),
+        # Final step (σ<0.400, e.g. β12 σ=0.2707 / β11 σ=0.3032):
+        #   Boundary Dense (blocks 0-3, 46-49) + ultra-tight Sol (tau=0.90, aug=128) + 12% guard
         StepRule(
             sigma_ge=0.0,
             mode="sparse",
-            tau=0.75,
+            tau=0.90,
             token_aug=128,
             layer_schedule="uniform",
-            extra_dense_spec="0-1,48-49",
-            sink_q_mode="audio_only",
+            extra_dense_spec="0-3,46-49",
+            sink_q_mode="full",
+            q_outlier_guard=0.12,
         ),
     ),
 }
@@ -305,6 +379,7 @@ def parse_step_rules(spec: str | None) -> tuple[StepRule, ...]:
         extra_dense_spec = ""
         a3_enabled = None
         sink_q_mode = None
+        q_outlier_guard = 0.0
 
         for kv in body.split(","):
             tok = kv.strip()
@@ -361,6 +436,11 @@ def parse_step_rules(spec: str | None) -> tuple[StepRule, ...]:
                     a3_enabled = False
             elif kl in ("sink_q", "sink_q_mode") and vl in _VALID_SINK_Q_MODES:
                 sink_q_mode = vl
+            elif kl in ("qguard", "q_outlier_guard"):
+                try:
+                    q_outlier_guard = max(0.0, min(0.50, float(v)))
+                except ValueError:
+                    pass
 
         rules.append(
             StepRule(
@@ -376,6 +456,7 @@ def parse_step_rules(spec: str | None) -> tuple[StepRule, ...]:
                 extra_dense_spec=extra_dense_spec,
                 a3_enabled=a3_enabled,
                 sink_q_mode=sink_q_mode,
+                q_outlier_guard=q_outlier_guard,
             )
         )
 
@@ -433,6 +514,7 @@ def resolve_step_decision(
 
     eff_sched = matched.layer_schedule if matched.layer_schedule is not None else str(base_schedule)
     sink_tag = f",sink_q={matched.sink_q_mode}" if matched.sink_q_mode else ""
+    qg_tag = f",qguard={matched.q_outlier_guard:.2f}" if matched.q_outlier_guard > 0.0 else ""
     return StepDecision(
         force_dense=False,
         tau=eff_tau,
@@ -440,7 +522,8 @@ def resolve_step_decision(
         layer_schedule=eff_sched,
         extra_dense_spec=matched.extra_dense_spec,
         a3_enabled=matched.a3_enabled,
-        rule_label=f"{prof}@sigma>={matched.sigma_ge:.2f}->tau={eff_tau:.2f},aug={eff_aug},{eff_sched}{sink_tag}",
+        rule_label=f"{prof}@sigma>={matched.sigma_ge:.2f}->tau={eff_tau:.2f},aug={eff_aug},{eff_sched}{sink_tag}{qg_tag}",
         sink_q_mode=matched.sink_q_mode,
         explicit_sparse=(matched.mode == "sparse"),
+        q_outlier_guard=float(matched.q_outlier_guard),
     )

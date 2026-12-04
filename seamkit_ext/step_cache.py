@@ -145,14 +145,41 @@ def finish_prefetch_early(prefetch_queue, device: torch.device) -> None:
 def _canonical_slice_to_cpu(
     h: torch.Tensor,
     active_morton: tuple[int, int, torch.Tensor] | None,
+    chunk_tokens: int = 4096,
 ) -> torch.Tensor:
-    """Copy `h [S, D]` onto CPU in canonical (un-permuted) order without extra full GPU buffer."""
-    out = h.detach().to(device="cpu", copy=True).contiguous()
-    if active_morton is not None:
-        va, vb, inv_dev = active_morton
-        if out.ndim == 2 and out.shape[0] >= vb:
-            inv_cpu = inv_dev.detach().to(device="cpu")
-            out[va:vb] = out[va:vb].index_select(0, inv_cpu)
+    """Copy `h [S, D]` onto CPU in canonical (un-permuted) order with low scratch overhead.
+
+    When `active_morton` is active on CUDA, un-permutes on GPU in small `chunk_tokens` slices
+    (~42 MiB) instead of allocating a second full 822 MiB CPU tensor for slow CPU `index_select`.
+    """
+    if active_morton is None or h.ndim != 2 or not h.is_cuda:
+        out = h.detach().to(device="cpu", copy=True).contiguous()
+        if active_morton is not None:
+            va, vb, inv_dev = active_morton
+            if out.ndim == 2 and out.shape[0] >= vb:
+                inv_cpu = inv_dev.detach().to(device="cpu")
+                out[va:vb] = out[va:vb].index_select(0, inv_cpu)
+        return out
+
+    va, vb, inv_dev = active_morton
+    s_len = int(h.shape[0])
+    if s_len < vb or vb <= va:
+        return h.detach().to(device="cpu", copy=True).contiguous()
+
+    out = torch.empty(h.shape, dtype=h.dtype, device="cpu")
+    h_det = h.detach()
+    if va > 0:
+        out[:va].copy_(h_det[:va])
+    tc = max(1024, int(chunk_tokens))
+    vid_h = h_det[va:vb]
+    vid_len = vb - va
+    for off in range(0, vid_len, tc):
+        end = min(off + tc, vid_len)
+        gathered = vid_h.index_select(0, inv_dev[off:end])
+        out[va + off : va + end].copy_(gathered)
+        del gathered
+    if vb < s_len:
+        out[vb:].copy_(h_det[vb:])
     return out
 
 
@@ -198,6 +225,30 @@ def _in_step_window(
         return float(start_percent) <= progress <= float(end_percent)
     # Fallback sigma bounds when sampler did not pass `sample_sigmas`
     return 0.16 <= float(sigma) <= 0.93
+
+
+def _has_future_window_step(
+    sigma: float | None,
+    sample_sigmas: torch.Tensor | None,
+    end_percent: float,
+) -> bool:
+    """True when at least one FUTURE step after `sigma` can still enter the replay window.
+
+    Avoids synchronously copying 1.64+ GiB of anchor/delta tensors to CPU on final steps
+    (e.g. Steps 12-14 past `end_percent=0.80`) that can never be replayed.
+    """
+    if sigma is None or not math.isfinite(sigma) or sigma <= 0.0:
+        return False
+    if isinstance(sample_sigmas, torch.Tensor) and sample_sigmas.numel() >= 3:
+        vals = sample_sigmas.detach().to(device="cpu", dtype=torch.float64).flatten()
+        n_steps = int(vals.numel()) - 1
+        idx = int((vals[:-1] >= float(sigma) - 1e-6).sum().item()) - 1
+        idx = max(0, min(idx, n_steps - 1))
+        if idx >= n_steps - 1:
+            return False
+        next_progress = (idx + 1) / float(max(1, n_steps - 1))
+        return next_progress <= float(end_percent) + 1e-6
+    return float(sigma) >= 0.16
 
 
 class H3StepCache:
@@ -318,15 +369,19 @@ class H3StepCache:
                 t1 = min(t0 + tc, s_len)
                 h_after_b0[t0:t1].add_(last_delta[t0:t1].to(device=dev, dtype=dt, non_blocking=True))
         else:
+            if not all(math.isfinite(float(w)) for w in weights):
+                return False, "nonfinite", score
+            all_finite = torch.tensor(True, dtype=torch.bool, device=dev)
             for t0 in range(0, s_len, tc):
                 t1 = min(t0 + tc, s_len)
                 acc = torch.zeros((t1 - t0, h_after_b0.shape[1]), dtype=torch.float32, device=dev)
                 for w, (_, delta_cpu) in zip(weights, st.history):
                     acc.add_(delta_cpu[t0:t1].to(device=dev, dtype=torch.float32, non_blocking=True), alpha=w)
-                if not torch.isfinite(acc).all():
-                    return False, "nonfinite", score
+                all_finite = all_finite & torch.isfinite(acc).all()
                 h_after_b0[t0:t1].add_(acc.to(dtype=dt))
                 del acc
+            if not bool(all_finite.item()):
+                return False, "nonfinite", score
 
         if is_teacache:
             st.accumulated_drift = float(score)
@@ -334,6 +389,14 @@ class H3StepCache:
         st.consecutive_hits += 1
         st.hit_steps += 1
         return True, replay_kind, score
+
+    def should_capture_step(
+        self,
+        sigma: float | None,
+        sample_sigmas: torch.Tensor | None,
+    ) -> bool:
+        """True if storing this step's residual can still serve a future cache HIT."""
+        return _has_future_window_step(sigma, sample_sigmas, self.config.end_percent)
 
     def snapshot_anchor(
         self,
@@ -343,7 +406,9 @@ class H3StepCache:
         tensor_bytes = int(h_after_b0.numel()) * int(h_after_b0.element_size())
         if tensor_bytes > int(self.config.max_cache_mb) * 1024 * 1024:
             return None
-        return _canonical_slice_to_cpu(h_after_b0, active_morton)
+        return _canonical_slice_to_cpu(
+            h_after_b0, active_morton, chunk_tokens=self.config.replay_chunk_tokens
+        )
 
     def store_full_step(
         self,
@@ -362,18 +427,35 @@ class H3StepCache:
         st.prev_step_indicator = indicator
         if anchor_cpu is None or sigma is None:
             return
-        # Compute `delta_tail = h_final_canonical - anchor_cpu` in CPU chunks (zero GPU overhead)
+        # Compute `delta_tail = h_final_canonical - anchor_cpu` in small chunks.
+        # On CUDA, do subtraction + `isfinite` reduction on GPU (~42 MiB scratch) so we avoid
+        # 430M-element CPU subtraction and CPU `isfinite` scan (1 GPU->CPU bool sync total).
         s_len = int(h_final_canonical.shape[0])
         tc = max(1024, int(self.config.replay_chunk_tokens))
         delta_cpu = torch.empty_like(anchor_cpu)
-        for t0 in range(0, s_len, tc):
-            t1 = min(t0 + tc, s_len)
-            fin_c = h_final_canonical[t0:t1].detach().to(device="cpu", dtype=anchor_cpu.dtype)
-            delta_cpu[t0:t1] = fin_c - anchor_cpu[t0:t1]
-            del fin_c
-        if not torch.isfinite(delta_cpu).all():
-            st.clear()
-            return
+        h_det = h_final_canonical.detach()
+        if h_det.is_cuda:
+            dev = h_det.device
+            all_finite = torch.tensor(True, dtype=torch.bool, device=dev)
+            for t0 in range(0, s_len, tc):
+                t1 = min(t0 + tc, s_len)
+                anc_g = anchor_cpu[t0:t1].to(device=dev, dtype=h_det.dtype, non_blocking=True)
+                diff_g = h_det[t0:t1] - anc_g
+                all_finite = all_finite & torch.isfinite(diff_g).all()
+                delta_cpu[t0:t1].copy_(diff_g.to(dtype=anchor_cpu.dtype))
+                del anc_g, diff_g
+            if not bool(all_finite.item()):
+                st.clear()
+                return
+        else:
+            for t0 in range(0, s_len, tc):
+                t1 = min(t0 + tc, s_len)
+                fin_c = h_det[t0:t1].to(device="cpu", dtype=anchor_cpu.dtype)
+                delta_cpu[t0:t1] = fin_c - anchor_cpu[t0:t1]
+                del fin_c
+            if not torch.isfinite(delta_cpu).all():
+                st.clear()
+                return
         max_keep = self._max_history_entries(int(delta_cpu.numel()) * int(delta_cpu.element_size()))
         st.history.append((float(sigma), delta_cpu))
         if len(st.history) > max_keep:

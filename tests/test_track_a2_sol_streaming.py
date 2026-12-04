@@ -234,55 +234,64 @@ def test_stats_cache_head_slice_survives_hc_change():
 
 
 def test_dense_blocks_only_disables_streaming_for_those_blocks():
-    """Bug 1 regression: dense_blocks={48,49} must NOT force blocks 0..47 off streaming hc=3,
-    AND must NEVER drop hc downward on dense blocks when sol_streaming=False (prevents 8GB OOM)."""
+    """Bug 1 & WDDM regression: mixed dense_blocks={0-3,46-49} must keep ONE constant uniform
+    `hc` across all 50 blocks of a step (never flip 4->2->4 mid-step or drop hc on dense blocks),
+    and A2 streaming must still save a full `hc` tier vs non-streaming Sol-Attn on 8GB."""
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA for 8GB VRAM plan check")
     dev = torch.device("cuda")
     # Simulate RTX 4060 8GB: S=152,635, LoRA_R=82, sol_dense_blocks={48, 49}
     sol_ctx = {"streaming": True, "dense_blocks": frozenset({48, 49}), "token_aug": 64}
-    for bidx in (0, 24, 47):
-        block_is_dense = bidx in sol_ctx["dense_blocks"]
-        assert block_is_dense is False
-        _, hc_sparse, _, _, _, _ = cs._resolve_vram_plan(
+    has_dense = bool(sol_ctx.get("dense_blocks"))
+    hcs_seen = set()
+    for bidx in (0, 24, 47, 48, 49):
+        _, hc_blk, _, _, _, _ = cs._resolve_vram_plan(
             head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=152635,
             hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
             use_sol=True, sol_token_aug=64, dtype_bytes=2, lora_rank_sum=82,
-            sol_streaming=(cs._a2_enabled(sol_ctx) and not block_is_dense),
+            sol_streaming=cs._a2_enabled(sol_ctx),
             sol_chunk_tokens=4096,
+            include_dense_peak=has_dense,
         )
-        # On 8GB GPU this stays at hc=3 (not bumped to 4); on larger GPUs hc<=3.
-        assert hc_sparse <= 3, f"block {bidx} unexpectedly bumped to hc={hc_sparse}"
+        hcs_seen.add(hc_blk)
+    assert len(hcs_seen) == 1, f"hc drifted mid-step across dense/sparse blocks: {hcs_seen}"
+    hc_sparse = next(iter(hcs_seen))
+    # On 8GB GPU WDDM-calibrated budget (5.20 GiB), uniform hc=4 ([14]*4, 4.54 GiB) avoids uneven hc=3.
+    assert hc_sparse <= 4, f"10s 1080p streaming unexpectedly bumped to hc={hc_sparse}"
 
-    # Verify dense blocks when sol_streaming=False keep EXACT same hc as sparse blocks (NEVER drop hc 4->3 or 10->6!)
+    # Verify dense blocks when sol_streaming=False keep EXACT same hc as sparse blocks
     for seq_len in (152476, 228000):
         sol_ctx_off = {"streaming": False, "dense_blocks": frozenset({48, 49}), "token_aug": 64}
         _, hc_b0, _, _, _, _ = cs._resolve_vram_plan(
             head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=seq_len,
             hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
             use_sol=(sol_ctx_off is not None), sol_token_aug=64, dtype_bytes=2, lora_rank_sum=82,
-            sol_streaming=(cs._a2_enabled(sol_ctx_off) and (0 not in sol_ctx_off["dense_blocks"])),
+            sol_streaming=cs._a2_enabled(sol_ctx_off),
             sol_chunk_tokens=4096,
+            include_dense_peak=True,
         )
         _, hc_b48, _, _, _, _ = cs._resolve_vram_plan(
             head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=seq_len,
             hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
             use_sol=(sol_ctx_off is not None), sol_token_aug=64, dtype_bytes=2, lora_rank_sum=82,
-            sol_streaming=(cs._a2_enabled(sol_ctx_off) and (48 not in sol_ctx_off["dense_blocks"])),
+            sol_streaming=cs._a2_enabled(sol_ctx_off),
             sol_chunk_tokens=4096,
+            include_dense_peak=True,
         )
         assert hc_b48 == hc_b0, f"S={seq_len}: dense block 48 hc={hc_b48} drifted from block 0 hc={hc_b0}!"
 
     total_vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
     if total_vram_gib <= 9.0:
-        _, hc_old_bug, _, _, _, _ = cs._resolve_vram_plan(
+        _, hc_nonstr, _, _, _, _ = cs._resolve_vram_plan(
             head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=152635,
             hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
             use_sol=True, sol_token_aug=64, dtype_bytes=2, lora_rank_sum=82,
             sol_streaming=False, sol_chunk_tokens=4096,
+            include_dense_peak=True,
         )
-        assert hc_old_bug == 4 and hc_sparse == 3, (
-            f"expected 8GB fix to keep hc=3 vs non-streaming hc=4, got sparse={hc_sparse} non_stream={hc_old_bug}"
+        assert hc_nonstr == 7 and hc_sparse == 4, (
+            f"expected 8GB A2 streaming to keep uniform hc=4 vs non-streaming hc=7, "
+            f"got sparse={hc_sparse} non_stream={hc_nonstr}"
         )
 
 
@@ -345,11 +354,54 @@ def test_15s_1080p_8gb_avoids_uneven_hc10_and_caps_mlp_tc():
         head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=152476,
         hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
         use_sol=True, sol_token_aug=64, dtype_bytes=2, lora_rank_sum=82,
-        sol_streaming=False, sol_chunk_tokens=4096,
+        sol_streaming=True, sol_chunk_tokens=4096,
     )
-    assert mode10 == "streaming" and hc10 == 4, f"expected uniform hc=4 on 10s 8GB, got hc={hc10}"
+    assert mode10 == "streaming" and hc10 == 4, f"expected uniform hc=4 on 10s 1080p A2 8GB, got hc={hc10}"
     assert tc10 == 2048, f"expected MLP tc capped to 2048 on 10s 8GB, got tc={tc10}"
-    assert mp10 < 1.80, f"unexpected 10s MLP estimate: {mp10:.2f}"
+    assert ap10 < 4.70 and mp10 < 1.80, f"unexpected 10s estimates: attn={ap10:.2f} mlp={mp10:.2f}"
+
+
+def test_15s_1p3mp_8gb_wddm_safe_uniform_hc4():
+    """WDDM 8GB spill regression (Exp 12): 15s 1.33MP (`S=142,809`) MUST pick uniform `hc=4`
+    (`[14]*4`) identically across Dense Step 0, Boundary-Dense+Sparse Step 1 (`aug=128`), and
+    Sparse Steps 2-11 (`aug=64`), never `hc=2` (7.28 GiB WDDM spill) or uneven `hc=3`, while
+    5s/10s (`S<=97k`) remain fast at `hc=2`."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    dev = torch.device("cuda")
+    total_vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+    if total_vram_gib > 9.0:
+        pytest.skip(f"8GB-specific test (GPU has {total_vram_gib:.1f} GiB)")
+
+    # 15s 1.33MP (S=142,809): Step 0 Dense, Step 1 Boundary Dense+Sparse aug=128, Steps 2-11 Sparse aug=64
+    for label, use_sol, str_on, aug, inc_dense in [
+        ("step0_dense", False, False, 64, False),
+        ("step1_mixed_aug128", True, True, 128, True),
+        ("step2_sparse_aug64", True, True, 64, False),
+    ]:
+        mode, hc, tc, ap, mp, budget = cs._resolve_vram_plan(
+            head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=142809,
+            hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
+            use_sol=use_sol, sol_token_aug=aug, dtype_bytes=2, lora_rank_sum=0,
+            sol_streaming=str_on, sol_chunk_tokens=4096, include_dense_peak=inc_dense,
+        )
+        assert mode == "streaming" and hc == 4, (
+            f"15s 1.33MP {label}: expected uniform hc=4, got hc={hc} (ap={ap:.2f}, budget={budget:.2f})"
+        )
+        assert tc == 2048 and ap < 4.50 and budget <= 5.30, (
+            f"15s 1.33MP {label}: unexpected plan tc={tc} ap={ap:.2f} budget={budget:.2f}"
+        )
+
+    # 5s 1.33MP (51k), 5s 1080p (80k), 10s 1.33MP (97k) must all stay fast at hc=2
+    for S_fast in (51200, 80138, 97013):
+        for use_sol, str_on, inc_dense in ((False, False, False), (True, True, True), (True, True, False)):
+            _, hc_fast, _, ap_fast, _, _ = cs._resolve_vram_plan(
+                head_chunks=0, token_chunk=16384, out_proj_mode="auto", seq_len=S_fast,
+                hidden=5376, heads=56, head_dim=128, ffn=14336, device=dev,
+                use_sol=use_sol, sol_token_aug=128, dtype_bytes=2, lora_rank_sum=0,
+                sol_streaming=str_on, sol_chunk_tokens=4096, include_dense_peak=inc_dense,
+            )
+            assert hc_fast == 2, f"S={S_fast} unexpectedly moved off hc=2 -> hc={hc_fast} (ap={ap_fast:.2f})"
 
 
 def test_sm89_int8_token_chunk_auto_cap():
@@ -1008,6 +1060,7 @@ if __name__ == "__main__":
     _run_cuda(test_dense_blocks_only_disables_streaming_for_those_blocks)
     _run_cuda(test_staged_sageattn_releases_qk_before_v_projection)
     _run_cuda(test_15s_1080p_8gb_avoids_uneven_hc10_and_caps_mlp_tc)
+    _run_cuda(test_15s_1p3mp_8gb_wddm_safe_uniform_hc4)
     _run(test_sm89_int8_token_chunk_auto_cap)
     _run(test_gather_rope_rows_t1_and_6d_safe)
     _run(test_row_perm_is_identity_outside_video_span)

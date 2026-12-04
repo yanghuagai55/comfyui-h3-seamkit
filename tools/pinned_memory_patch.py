@@ -193,8 +193,10 @@ PRESETS = [
      "完全回到 ComfyUI 出厂状态"),
     ("std045", "0.45 默认", 0.45, 16, "",
      "本机旧基线（13:40 那次跑通用的就是它）"),
-    ("stable", "新设置（稳定跑通）★", 0.45, 16, "--disable-async-offload",
-     "2026-09-25 实测二采 4/4 全过、25分33秒出片"),
+    ("stable", "推荐设置（0.45 + 2-stream 异步卸载）★", 0.45, 16, "",
+     "aimdo 0.6.0 + W6A8 实测全稳，保持双流异步卸载（省 ~18-25s）"),
+    ("no_async", "旧版兼容（禁异步卸载）", 0.45, 16, "--disable-async-offload",
+     "仅旧版 aimdo 0.5.2 遇异步崩溃时临时兜底"),
 ]
 PRESET_BY_KEY = {k: (k, n, a, b, e, note) for k, n, a, b, e, note in PRESETS}
 

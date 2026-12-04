@@ -379,6 +379,31 @@ def preflight_high_res(
 # 3. WDDM spill sentinel
 # ---------------------------------------------------------------------------
 
+_NVML_STATE: dict[str, object] = {"tried": False, "mod": None, "handle": None}
+
+
+def _cached_nvml_power_w() -> float | None:
+    if not _NVML_STATE["tried"]:
+        _NVML_STATE["tried"] = True
+        try:
+            import pynvml  # type: ignore
+
+            pynvml.nvmlInit()
+            _NVML_STATE["mod"] = pynvml
+            _NVML_STATE["handle"] = pynvml.nvmlDeviceGetHandleByIndex(0)
+        except Exception:
+            _NVML_STATE["mod"] = None
+            _NVML_STATE["handle"] = None
+    mod = _NVML_STATE["mod"]
+    handle = _NVML_STATE["handle"]
+    if mod is None or handle is None:
+        return None
+    try:
+        return float(mod.nvmlDeviceGetPowerUsage(handle)) / 1000.0
+    except Exception:
+        return None
+
+
 class WddmSentinel:
     """Warn when reserved VRAM nears the 8 GB ceiling or the GPU stops doing work."""
 
@@ -395,14 +420,7 @@ class WddmSentinel:
         self.warnings: list[str] = []
 
     def _power_w(self) -> float | None:
-        try:
-            import pynvml  # type: ignore
-
-            pynvml.nvmlInit()
-            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            return float(pynvml.nvmlDeviceGetPowerUsage(handle)) / 1000.0
-        except Exception:
-            return None
+        return _cached_nvml_power_w()
 
     def sample(self, block_idx: int | None, device=None, *, blocks: tuple[int, ...] = SENTINEL_BLOCKS) -> dict | None:
         """Sample only at the configured block indices (cheap, once or twice per step)."""
@@ -427,7 +445,9 @@ class WddmSentinel:
                 f"block {block_idx}: reserved {snap['reserved_gib']:.2f} GiB > {self._limit:.1f} GiB — "
                 "WDDM is about to spill into shared memory (21x slowdown)"
             )
-        if snap["power_w"] is not None and snap["power_w"] < self._floor:
+        # Only warn on low package power at steady-state blocks (block > 0): block 0 runs
+        # immediately after step-boundary/preflight idle and produces false PCIe alarms.
+        if int(block_idx) > 0 and snap["power_w"] is not None and snap["power_w"] < self._floor:
             msgs.append(
                 f"block {block_idx}: package power {snap['power_w']:.0f} W < {self._floor:.0f} W — "
                 "GPU is idle-waiting on PCIe/WDDM rather than computing"

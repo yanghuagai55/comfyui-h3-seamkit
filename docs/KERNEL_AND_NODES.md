@@ -20,16 +20,16 @@
    - 采用 `prequantize_int8_attention` 提前释放 BF16 Q/K/V 控峰值显存；实测相对 FP32 SDPA 精度达 **`cos=0.99987 / RMSE 0.0141`**（比外部 SM89 FP8-PV 精确 `2.4×`），速度基本持平。
 
 ### 第二档 · 对接上游作者原理的注意力与步级大刀
-4. **4 相位移位 `3D Morton (4×4×4)`（2A · `sol_morton_curve="auto"|"3d"|"2d_frame"`）**：
-   - 对齐官方 `nodes_sparse_attention.py` 的 `4×4×4` VSA 立方体与原作者 `_morton_h3.py` 的 `3d` 曲线。相比原 `2d_frame (1×8×8)`（单块 `256×256 px` 易将发丝/手指均值稀释进背景），`4×4×4` 空间粒度缩小 4 倍至 `128×128 px × 4 帧`，静态背景误差降 **`4.3×`**、快速运动前景同步反超且稀疏度更高。
-   - 叠加 4 相位 3D 移位 `(0,0,0), (2,2,2), (1,2,0), (3,0,2)`，每 4 层把空间 128px 缝和时间 4 帧缝全部移入块内部。
-5. **官方对齐 `exact_kv_and_audio_q` 与高召回 3D 步表（2B & 2C · [`seamkit_ext/step_schedule.py`](../seamkit_ext/step_schedule.py)）**：
-   - 严格对齐官方 `nodes_sparse_attention.py` L94-100：`sink_blocks` 覆盖完整前缀（所有视频 query 100% 精确看文本/参考图/音频），`sink_q` 仅对目标音频行跑全稠密。
-   - 新增 **`singlepass_15_kernel_fast`**（推荐主档）：Step 0 保持 100% 全稠密锁构图，Step 1 与 Step 14 末步改用高召回 3D Sol-Attn（`tau=0.75, aug=128, dense_blocks="0-1,48-49"`），单步耗时由 `138s` 降至 `86–90s` 且 128px 块缝更干净；另提供保守档 **`singlepass_15_kernel_safe`**（Step 0+1 保持全稠密，仅替末步）。
-6. **中段 `TeaCache` 累计漂移 + 二阶 Chebyshev 外推（`teacache_budget=0.15`）**：
-   - 保护前 4 步构图与后 3 步 1080p 精修，仅在步 4–11 按 block-0 累计 L1 漂移隔步跳过 4 步（单步 `~2.3s`），配合内核大刀实现 5s 1080p **`1.503×`** 综合提速与 **`6695 MB`** 低显存。
+4. **对齐作者 PR #117 的 `2d_frame` 默认曲线与可选 `3D Morton`（2A · `sol_morton_curve="auto"|"2d_frame"|"3d"`）**：
+   - `auto` 默认对齐上游作者 PR #117 启用 **`2d_frame` (`8×8` 单帧 2D Morton)**，避免 H3 非均匀 `FRAME_PER_TOKEN=(1,4,4,4,4)` 时间网格下 `4×4×4` 3D 立方块横跨 `0.54–0.67s` 导致推镜细竖杆涂抹变形；同时保留 `3d` 选项供静态镜头按需启用。
+5. **真 `CONST-2M` 二阶多步 ODE 采样器 + 零 TeaCache 原生减步步表（[`seamkit_ext/const_ode_sampler.py`](../seamkit_ext/const_ode_sampler.py) · [`seamkit_ext/step_schedule.py`](../seamkit_ext/step_schedule.py)）**：
+   - **`MiniMaxH3Const2MSampler`**（第 22 个 V3 节点，`const_2m_midpoint | const_2m_heun | ipndm_v2`，严格 1 NFE/步）：在真 `CONST` half-log-SNR $\lambda(\sigma)=\ln\frac{1-\sigma}{\sigma}$ 空间推进二阶多步确定性 ODE（修复 ComfyUI 原生 `dpmpp_2m`/`res_multistep` 硬编码 EDM $-\ln\sigma$ 造成的低 $\sigma$ 尾段过冲），原生兼容 `ModelSamplingAV` 音画 `NestedTensor`，配合 `BasicScheduler(beta, 12 步)` 消除 `simple(shift=12)` 末步 `0.4615→0` 悬崖，零缓存无损减步 20%–27%。
+   - **Top-1 默认主档 `singlepass_12_const_safe`**：Step 0 100% 全稠密锁构图，Step 1 / Steps 9–10 / 末步采用**边界稠密（`0-3,46-49`）+ 紧高召回 Sol（`tau=0.90–1.00, aug=64–128`）**，全稀疏步（Steps 1–11）均为全 50 层 `uniform`（彻底取消中段 `u_shape_balanced` `aug=0` 盲区）+ 完整 `sink_q_mode="full"` + **`q_outlier_guard=0.10–0.12` 块内 Query 峰度小目标护栏**（保护远景人脸与灯笼细字）；默认 **`teacache_budget=0.0`（零 TeaCache）**。
+   - 另保留 15 步金标准 **`singlepass_15_kernel_safe`**（Step 0/1/14 全稠密、全稀疏步 `uniform` + `q_outlier_guard=0.08–0.10` + `sink_q_mode="full"`）与激进极速档 **`singlepass_15_kernel_fast`**。
+6. **可选中段 `TeaCache`（`teacache_budget`，默认已置 `0.0` 关闭）**：
+   - 在 Sulphur-3 `shift=12` 15 步单采上，跳过 4–5 步易引起高频细密铁丝断连，已不再作为默认加速方案；仅作为高级可选开关保留给用户按需测试。
 7. **WDDM 防溢出求解器 + 32GB 工作集保护 + 零 Commit 内存 `SafeCorrector`**：
-   - 预算公式 $B_{\text{act}}=\max(2.0\text{ GiB},\;0.88\,V-0.90\text{ GiB})$（8GB 上 `6.14 GiB`），自动在 `{1,2,4,7,14,28}` 选档。
+   - 预算公式 $B_{\text{act}}=\max(2.0\text{ GiB},\;0.88\,V-1.84\text{ GiB})$（8GB 上 `5.20 GiB`，计入 `async-offload` + `W6A8→INT8` 1-shot 权重缓冲与分配池），自动在均匀头分块 `{2,4,7,14,28}` 选档（5s/10s 1.33MP 保持 `hc=2`，15s 1.33MP / 10s 1080p 自动选均匀 `hc=4`，15s 1080p 自动选均匀 `hc=14`，且同一步内混合稠密+稀疏层强制统一 `hc` 防分配池分裂）。
    - [`seamkit_ext/wddm_guard.py`](../seamkit_ext/wddm_guard.py) 在 `OUTER_SAMPLE` 前自动卸载闲置 15GB TE 与 3.4GB VAE 并挂起不兼容异构层的 `aimdo` 编译器护栏。
    - [`safe_corrector.py`](../safe_corrector.py) 支持只读 `mmap_bf16_stream`（`0.00 GiB` Private Commit 内存）+ CUDA 双流异步预取 + `SageAttention2++ (D=64)`（与官方 FP32 余弦 `cos=0.99957`）。
 
@@ -37,18 +37,25 @@
 
 ## 二、可选原生 CUDA 加速组件（免手动编译，缺编译器自动无损降级）
 
-本仓库 [`csrc/`](../csrc/) 下共含 **3 个独立 CUDA C++17 源码文件**（零 PyTorch C++ ABI 耦合，仅用 `ctypes` C ABI）：
+本仓库 [`csrc/`](../csrc/) 下共含 **5 个独立 CUDA C++17 源码文件**（零 PyTorch C++ ABI 耦合、零 CUTLASS、零 Triton，仅用 `ctypes` C ABI）：
 
-| 可选 CUDA 源文件 | Python 加载器 | 核心作用 | 缺 `nvcc`/MSVC 时的自动降级路径（零报错） |
+| 可选 CUDA 源文件 | Python 加载器 | 核心作用 | 缺 `nvcc`/MSVC 或非 SM89 时的自动降级路径（零报错） |
 |---|---|---|---|
+| **[`csrc/seamkit_sm89_sage.cu`](../csrc/seamkit_sm89_sage.cu)** *(v3.2 SM89 超级大刀)* | [`seamkit_ext/sm89_sage_ops.py`](../seamkit_ext/sm89_sage_ops.py) | 独立 SM89 Dense `P5` (`BQ=64, BK=128, 3 CTA/SM`, 实测 `95.6 TOPS`) + 零 `v_tp` 临时显存融合前端 + 块稀疏引擎 2C (`P3/P5`, 实测 `90.5–95.6 TOPS`, 全 9 核 `REG<=168 / 0 spill`, ~185 KB DLL) | 自动降级回标准 `sageattention` / `ck_pure_int8` 或原生 INT8 引擎 2A |
+| **[`csrc/seamkit_sm89_sol.cu`](../csrc/seamkit_sm89_sol.cu)** *(v3.2–v3.3 SM89 超级大刀)* | [`seamkit_ext/sm89_sol_ops.py`](../seamkit_ext/sm89_sol_ops.py) | 独立 SM89 Sol-Attn 全链路 DLL（全 25 核 `REG<=168 / 0 spill`, ~178 KB DLL）：`0 B` 额外显存双模 `sol_producer` (`int8 / fp8_e4m3`) + **零显存块内 Query 峰度小目标自适应护栏 (`prep_apply_q_outlier_guard`，复用 `mPart` 缓冲，6% 远景人脸相对误差 `45% → 0.18–0.32%`)** + `sol_route` 零重复计权 + `sol_token_v2` 双模精确逐 token Pass-2 尾部（`tok_delta=0.0`, 相对原版 `cos=0.999995 / rel_L2=0.25%–0.35%`）+ 100% 原生纯 INT8 3-CTA 流水线引擎 2A (`ldmatrix.x4 + d[2][8]` 乒乓 PV) | 自动降级回标准 `comfy_kitchen.sol_attn` / `sol_attn_chunked` |
 | **[`csrc/fused_convrot_cuda.cu`](../csrc/fused_convrot_cuda.cu)** *(v3.1 新增)* | [`seamkit_ext/fused_convrot_ops.py`](../seamkit_ext/fused_convrot_ops.py) | 全寄存器 warp-shuffle `RMS-AdaLN+PhaseGather+ConvRot-256` & `InvPerm+ConvRot-256`（`201–325 GB/s`） | 自动降级回标准 `comfy_kitchen.rms_adaln` + `quantize_int8_rowwise_convrot64` + `_permute_nhd_span_inplace` |
 | **[`csrc/rot_lora_cuda.cu`](../csrc/rot_lora_cuda.cu)** | [`rot_lora_ops.py`](../rot_lora_ops.py) | ConvRot-256 旋转域 `INT8 × BF16` 融合 LoRA 下投影（WMMA BF16 Tensor Core） | `cuda` (`.dll/.so`) → `triton` (`@triton.jit`) → `eager` (分块 PyTorch) |
 | **[`csrc/swiglu_convrot_cuda.cu`](../csrc/swiglu_convrot_cuda.cu)** | [`seamkit_ext/swiglu_convrot_ops.py`](../seamkit_ext/swiglu_convrot_ops.py) | 单遍共享内存融合 `SwiGLU + ConvRot-256 + INT8` | 优先用已安装 `comfy_kitchen` 原生 `input_act="swiglu"` → `cuda` DLL → 标准 Triton/PyTorch 分块 |
 
+- **节点开关 (`sm89_attn_engine`)**：`MiniMaxH3ChunkedSageAttentionPatch` 底部新增可选高级参数 `sm89_attn_engine`（`auto | fp8_pv | native_int8 | off`，默认 `auto`）：
+  - `auto`：`seamkit_accel_profile` 为 `safe/fast/extreme` 时在 SM89 上自动开启 `fp8_pv`（Sol 稀疏 P5 + 稠密 P5 + `token_aug` 重构），若 `fp8_pv` 不可用则自动回落 `native_int8`；`profile=off` 或 `H3_SEAMKIT_PATCH=0` 时保持原版链路；
+  - `fp8_pv`：强制启用跨动脉 SM89 FP8-PV 双 DLL（100% 兼容原生 W8A8 INT8 与 W6A8 权重）；
+  - `native_int8`：强制启用 100% 原生纯 INT8 3-CTA 流水线引擎 2A（零 FP8 路径）；
+  - `off`：关闭定制 SM89 注意力 DLL，回退原版 `comfy_kitchen` + `sageattention`。
 - **自动编译缓存**：若本机装有 `nvcc`（`CUDA_HOME`/`CUDA_PATH` 或 Windows `E:/cuda/bin/nvcc.exe`）及宿主编译器（MSVC `vcvars64.bat` 或 Linux `g++`），首次触发会自动按本机 `sm_XX` 编译缓存至 `build/*_sm<arch>_<sha>.dll/.so`；不装则静默降级，所有节点正常工作。
 - **一键自检当前激活后端**：
   ```bash
-  PYTHONPATH=. python -c "import rot_lora_ops as r; from seamkit_ext import fused_convrot_ops as f, swiglu_convrot_ops as s; print('fused_convrot:', f.active_backend(), '| rot_lora:', r.get_rot_lora_active_backend(), '| swiglu:', s.active_backend())"
+  PYTHONPATH=. python -c "import rot_lora_ops as r; from seamkit_ext import fused_convrot_ops as f, swiglu_convrot_ops as s, sm89_sage_ops as sg, sm89_sol_ops as sl; print('sm89_sage:', sg.active_backend(), '| sm89_sol:', sl.active_backend(), '| fused_convrot:', f.active_backend(), '| rot_lora:', r.get_rot_lora_active_backend(), '| swiglu:', s.active_backend())"
   ```
 - **手动编译参考（Linux 示例，将 `89` 换为本卡算力如 3090=`86`、4060/4090=`89`、5090=`120`；Windows 需在 x64 Native Tools 命令行加 `-Xcompiler "/utf-8 /MD" -allow-unsupported-compiler` 并输出 `.dll`）**：
   ```bash
@@ -87,8 +94,8 @@ comfyui-h3-seamkit/
 ├── sol_vae_decode.py               # Sol-H3-VAE 安全分块解码
 ├── vsr_stream_save.py              # 流式 RelayVSR Flash 解码直出 MP4（32GB 防内存 OOM）
 ├── h3_upscale.py                   # 二采执行与 [SeamKit] 遥测日志
-├── csrc/                           # 3 个可选原生 CUDA 源码（fused_convrot / rot_lora / swiglu_convrot）
-├── seamkit_ext/                    # 融合 ConvRot 封装、Track A2 流式、W6A8 1-shot、步表、TeaCache、渐进分辨率、WDDM 护栏
+├── csrc/                           # 5 个可选原生 CUDA 源码（seamkit_sm89_sage / seamkit_sm89_sol / fused_convrot / rot_lora / swiglu_convrot）
+├── seamkit_ext/                    # SM89 双引擎注意力、融合 ConvRot、Track A2 流式、W6A8 1-shot、步表、TeaCache、渐进分辨率、WDDM 护栏
 ├── nodes.py / nodes_firstpass.py   # 上下游规划、一采采样
 ├── nodes_latent_cache.py           # AV latent 存读
 ├── hardcut_math.py / bridge.py     # 帧网格与 T8 运行时桥
@@ -101,6 +108,9 @@ comfyui-h3-seamkit/
 
 ### 运行测试
 ```bash
+PYTHONPATH=. python tests/test_sm89_integration.py
+PYTHONPATH=. python tests/test_sm89_sage_ops.py
+PYTHONPATH=. python tests/test_sm89_sol_ops.py
 PYTHONPATH=. python tests/test_kernel_surgery_v3.py
 PYTHONPATH=. python tests/test_singlepass_accel.py
 PYTHONPATH=. python tests/test_track_a3_route3_sol.py

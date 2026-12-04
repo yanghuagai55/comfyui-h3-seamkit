@@ -742,17 +742,31 @@ def test_2bc_sink_audio_q_and_15step_kernel_presets_with_boundary_guard():
             assert {0, 1, 48, 49}.issubset(ctx["dense_blocks"])
             assert ctx["sink_q"] == expected_audio_sink_q
 
-    # (b) `singlepass_15_kernel_safe`
-    cfg_ksafe = dict(cfg_wf, sol_step_profile="singlepass_15_kernel_safe")
+    # (b) `singlepass_15_kernel_safe` (Plan B — recommended structure-safe default):
+    # Steps 0, 1, 14 stay 100% dense; Steps 2-13 keep full prefix sink_q (even if base
+    # sol_sink_mode is `exact_kv_and_audio_q`) so <Picture> reference geometry stays locked.
+    cfg_ksafe = dict(cfg_wf, sol_sink_mode="exact_kv_and_audio_q", sol_step_profile="singlepass_15_kernel_safe")
     for k, sig in enumerate(sigmas):
         ctx, _ = cs._build_sol_context(layout, total_s, cfg_ksafe, {"sigmas": torch.tensor([sig])})
-        if k in (0, 1):
+        if k in (0, 1, 14):
             assert ctx is None, f"kernel_safe step {k} (σ={sig:.4f}) must stay dense"
         else:
             assert ctx is not None, f"kernel_safe step {k} (σ={sig:.4f}) must be sparse"
-            assert ctx["sink_q"] == expected_audio_sink_q
-            if k == 14:
-                assert abs(ctx["tau"] - 0.75) < 1e-6 and ctx["token_aug"] == 128
+            assert ctx["sink_q"] == expected_sink_blocks, (
+                f"kernel_safe step {k} must keep full prefix sink_q={expected_sink_blocks}, got {ctx['sink_q']}"
+            )
+            if sig >= 0.960 - 1e-6:
+                assert abs(ctx["tau"] - 1.15) < 1e-6 and ctx["token_aug"] == 64
+                assert ctx["layer_schedule"] == "uniform"
+            elif sig >= 0.760 - 1e-6:
+                assert abs(ctx["tau"] - 1.25) < 1e-6 and ctx["token_aug"] == 64
+                assert ctx["layer_schedule"] == "uniform"
+                assert ctx["q_outlier_guard"] >= 0.08
+            else:
+                assert abs(ctx["tau"] - 1.00) < 1e-6 and ctx["token_aug"] == 64
+                assert ctx["layer_schedule"] == "uniform"
+                assert {0, 1, 48, 49}.issubset(ctx["dense_blocks"])
+                assert ctx["q_outlier_guard"] >= 0.08
 
     # (c) Legacy `singlepass_15_fast` MUST remain 100% unchanged!
     cfg_old = dict(cfg_wf, sol_step_profile="singlepass_15_fast")
@@ -781,7 +795,7 @@ def test_2bc_sink_audio_q_and_15step_kernel_presets_with_boundary_guard():
 def test_all_21_v3_node_schemas_and_widget_slots_frozen():
     ext = pkg.comfy_entrypoint()
     node_classes = asyncio.run(ext.get_node_list())
-    assert len(node_classes) == 21, f"Expected 21 V3 nodes, got {len(node_classes)}"
+    assert len(node_classes) == 22, f"Expected 22 V3 nodes, got {len(node_classes)}"
 
     schemas = {}
     for cls in node_classes:
@@ -836,16 +850,17 @@ def test_all_21_v3_node_schemas_and_widget_slots_frozen():
 
     # New widgets strictly appended at bottom, optional=True, advanced=True, safe defaults
     new_widgets = widget_inputs[32:]
-    assert [w.id for w in new_widgets] == ["sol_morton_curve", "dense_attn_backend"], (
+    assert [w.id for w in new_widgets] == ["sol_morton_curve", "dense_attn_backend", "sm89_attn_engine"], (
         f"Unexpected appended widgets: {[w.id for w in new_widgets]}"
     )
     for w in new_widgets:
         assert getattr(w, "optional", False) is True, f"{w.id} must be optional=True"
         assert getattr(w, "advanced", False) is True, f"{w.id} must be advanced=True"
 
-    morton_w, dense_w = new_widgets
+    morton_w, dense_w, sm89_w = new_widgets
     assert list(morton_w.options) == ["auto", "3d", "2d_frame"] and morton_w.default == "auto"
     assert list(dense_w.options) == ["sage_sm89_fp8", "ck_pure_int8"] and dense_w.default == "sage_sm89_fp8"
+    assert list(sm89_w.options) == ["auto", "fp8_pv", "native_int8", "off"] and sm89_w.default == "auto"
 
     # Check sol_sink_mode & sol_step_profile options updated without changing defaults
     sink_w = widget_inputs[8]
@@ -856,6 +871,7 @@ def test_all_21_v3_node_schemas_and_widget_slots_frozen():
     assert step_w.id == "sol_step_profile" and step_w.default == "off"
     assert "singlepass_15_kernel_fast" in list(step_w.options)
     assert "singlepass_15_kernel_safe" in list(step_w.options)
+    assert "singlepass_12_const_safe" in list(step_w.options)
 
     print(
         f"\n[Schema] All {len(node_classes)} V3 nodes valid; legacy widgets 0..31 frozen verbatim; "
