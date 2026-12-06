@@ -5,7 +5,7 @@
       "outputs": [],
       "color": "#222",
       "widgets_values": [
-        "## Sulphur-3 + MiniMax H3 单采原生 1080p（8GB 显存 / 32GB 内存 · SeamKit v3.3 峰度小主体保护版）\n\n**已预配架构原生 1080p 画质旗舰档（远景全身小脸/精细文字零涂抹，零 TeaCache 盲跳）**：\n- **真 `CONST-2M` 二阶多步 ODE（`#123 MiniMaxH3Const2MSampler`）+ `beta` 12 步（`#124`）**：修复 ComfyUI 原生 dpmpp_2m/res_multistep 硬编码 EDM `-ln(σ)` 尾段过冲，彻底铲除 `simple(shift=12)` 末步悬崖，严格 1 NFE/步；\n- **v3.3 升级版 `singlepass_12_const_safe` + SM89 零显存块内 Query 峰度小主体保护（`q_outlier_guard=0.10–0.12`）**：\n  - 彻底移除旧版 Steps 5–8 的 `u_shape_balanced(aug=0)` 中间 30 层盲区，全部稀疏步保持 `uniform(aug≥64)` + `sink_q_mode=full`；\n  - 在 Sol CUDA 核内直接以零额外显存（复用 `mPart`）计算每块尺度/纹理不变峰度 `kurt = max_t||q_t-c||² / mean_t||q_t-c||²`，自动把远景人脸/小字牌匾等高峰度块升级为精确全注意力；\n  - RTX 4060 8GB 实测 3s 原生 `1920×1088` 仅需 `9分31秒` 采样（`hc=auto→2, streaming`，零 WDDM 降速），远景动漫五官与鸟居牌匾达到蓝光级锐度！\n\n### 核心底层加速（全部内置在 `#201 ChunkedSage` 内，原生 1080p 零降分）\n1. **推荐底模（`UNETLoader`）**：`Sulphur-3_ref2va_w6a8.safetensors`（14.89 GiB，W6A8 32GB 内存零换页；亦 100% 兼容原生 W8A8 INT8 ConvRot）。\n2. **SM89 自编译双引擎 + 融合内核（`sm89_attn_engine=auto`，缺编译器自动无损降级）**：\n   - **SM89 独立双引擎注意力 DLL**：Dense `P5` (`95.6 TOPS`) + Sol 块稀疏 `FP8-PV (2C)` / 原生纯 INT8 `3-CTA (2A)` + 25-kernel 峰度小主体守卫 + 精确逐 token Pass-2 尾部 `sol_token_v2`；\n   - **W6A8 一次性 GPU INT8 解包 + Track A2 `1-GEMM` 融合头组 QKV** + **SM89 全寄存器融合 ConvRot-256 DLL**；\n   - **想更快速出 3K**：使用同目录 `workflow_sulphur3_singlepass_13mp_vsr3k_8gb.json`（`1.33MP + RelayVSR x2 detail=0.30`，3s 约 6.2 分钟直出真 3K）。\n3. **可选 `earlyCorr`（`#202 / #203` 默认 Bypass 关闭）**：二次元保持关闭最锐。\n4. **32GB 内存功耗提示**：跑 W6A8 建议去掉启动参数 `--disable-async-offload`，释放 4060 `~115W` 满血与 2-stream 异步预取。"
+        "## Sulphur-3 + MiniMax H3 单采原生 1080p（8GB 显存 / 32GB 内存 · SeamKit v3.35 峰度小主体保护版）\n\n**已预配架构原生 1080p 画质旗舰档（远景全身小脸/精细文字零涂抹，零 TeaCache 盲跳）**：\n- **真 `CONST-2M` 二阶多步 ODE（`#123 MiniMaxH3Const2MSampler`）+ `beta` 12 步（`#124`）**：修复 ComfyUI 原生 dpmpp_2m/res_multistep 硬编码 EDM `-ln(σ)` 尾段过冲，彻底铲除 `simple(shift=12)` 末步悬崖，严格 1 NFE/步；\n- **v3.3 升级版 `singlepass_12_const_safe` + SM89 零显存块内 Query 峰度小主体保护（`q_outlier_guard=0.10–0.12`）**：\n  - 彻底移除旧版 Steps 5–8 的 `u_shape_balanced(aug=0)` 中间 30 层盲区，全部稀疏步保持 `uniform(aug≥64)` + `sink_q_mode=full`；\n  - 在 Sol CUDA 核内直接以零额外显存（复用 `mPart`）计算每块尺度/纹理不变峰度 `kurt = max_t||q_t-c||² / mean_t||q_t-c||²`，自动把远景人脸/小字牌匾等高峰度块升级为精确全注意力；\n  - RTX 4060 8GB 实测 3s 原生 `1920×1088` 仅需 `9分31秒` 采样（`hc=auto→2, streaming`，零 WDDM 降速），远景动漫五官与鸟居牌匾达到蓝光级锐度！\n\n### 核心底层加速（全部内置在 `#201 ChunkedSage` 内，原生 1080p 零降分）\n1. **推荐底模（`UNETLoader`）**：`Sulphur-3_ref2va_w6a8.safetensors`（14.89 GiB，W6A8 32GB 内存零换页；亦 100% 兼容原生 W8A8 INT8 ConvRot）。\n2. **SM89 自编译双引擎 + 融合内核（`sm89_attn_engine=auto`，缺编译器自动无损降级）**：\n   - **SM89 独立双引擎注意力 DLL**：Dense `P5` (`95.6 TOPS`) + Sol 块稀疏 `FP8-PV (2C)` / 原生纯 INT8 `3-CTA (2A)` + 25-kernel 峰度小主体守卫 + 精确逐 token Pass-2 尾部 `sol_token_v2`；\n   - **W6A8 一次性 GPU INT8 解包 + Track A2 `1-GEMM` 融合头组 QKV** + **SM89 全寄存器融合 ConvRot-256 DLL**；\n   - **想更快速出 3K**：使用同目录 `workflow_sulphur3_singlepass_13mp_vsr3k_8gb.json`（`1.33MP + RelayVSR x2 detail=0.30`，3s 约 6.2 分钟直出真 3K）。\n3. **可选 `earlyCorr`（`#202 / #203` 默认 Bypass 关闭）**：二次元保持关闭最锐。\n4. **32GB 内存功耗提示**：跑 W6A8 建议去掉启动参数 `--disable-async-offload`，释放 4060 `~115W` 满血与 2-stream 异步预取。"
       ],
       "inputs": [],
       "flags": {},
@@ -27,7 +27,7 @@
       },
       "order": 0,
       "widgets_values_named": {
-        "text": "## Sulphur-3 + MiniMax H3 单采原生 1080p（8GB 显存 / 32GB 内存 · SeamKit v3.3 峰度小主体保护版）\n\n**已预配架构原生 1080p 画质旗舰档（远景全身小脸/精细文字零涂抹，零 TeaCache 盲跳）**：\n- **真 `CONST-2M` 二阶多步 ODE（`#123 MiniMaxH3Const2MSampler`）+ `beta` 12 步（`#124`）**：修复 ComfyUI 原生 dpmpp_2m/res_multistep 硬编码 EDM `-ln(σ)` 尾段过冲，彻底铲除 `simple(shift=12)` 末步悬崖，严格 1 NFE/步；\n- **v3.3 升级版 `singlepass_12_const_safe` + SM89 零显存块内 Query 峰度小主体保护（`q_outlier_guard=0.10–0.12`）**：\n  - 彻底移除旧版 Steps 5–8 的 `u_shape_balanced(aug=0)` 中间 30 层盲区，全部稀疏步保持 `uniform(aug≥64)` + `sink_q_mode=full`；\n  - 在 Sol CUDA 核内直接以零额外显存（复用 `mPart`）计算每块尺度/纹理不变峰度 `kurt = max_t||q_t-c||² / mean_t||q_t-c||²`，自动把远景人脸/小字牌匾等高峰度块升级为精确全注意力；\n  - RTX 4060 8GB 实测 3s 原生 `1920×1088` 仅需 `9分31秒` 采样（`hc=auto→2, streaming`，零 WDDM 降速），远景动漫五官与鸟居牌匾达到蓝光级锐度！\n\n### 核心底层加速（全部内置在 `#201 ChunkedSage` 内，原生 1080p 零降分）\n1. **推荐底模（`UNETLoader`）**：`Sulphur-3_ref2va_w6a8.safetensors`（14.89 GiB，W6A8 32GB 内存零换页；亦 100% 兼容原生 W8A8 INT8 ConvRot）。\n2. **SM89 自编译双引擎 + 融合内核（`sm89_attn_engine=auto`，缺编译器自动无损降级）**：\n   - **SM89 独立双引擎注意力 DLL**：Dense `P5` (`95.6 TOPS`) + Sol 块稀疏 `FP8-PV (2C)` / 原生纯 INT8 `3-CTA (2A)` + 25-kernel 峰度小主体守卫 + 精确逐 token Pass-2 尾部 `sol_token_v2`；\n   - **W6A8 一次性 GPU INT8 解包 + Track A2 `1-GEMM` 融合头组 QKV** + **SM89 全寄存器融合 ConvRot-256 DLL**；\n   - **想更快速出 3K**：使用同目录 `workflow_sulphur3_singlepass_13mp_vsr3k_8gb.json`（`1.33MP + RelayVSR x2 detail=0.30`，3s 约 6.2 分钟直出真 3K）。\n3. **可选 `earlyCorr`（`#202 / #203` 默认 Bypass 关闭）**：二次元保持关闭最锐。\n4. **32GB 内存功耗提示**：跑 W6A8 建议去掉启动参数 `--disable-async-offload`，释放 4060 `~115W` 满血与 2-stream 异步预取。"
+        "text": "## Sulphur-3 + MiniMax H3 单采原生 1080p（8GB 显存 / 32GB 内存 · SeamKit v3.35 峰度小主体保护版）\n\n**已预配架构原生 1080p 画质旗舰档（远景全身小脸/精细文字零涂抹，零 TeaCache 盲跳）**：\n- **真 `CONST-2M` 二阶多步 ODE（`#123 MiniMaxH3Const2MSampler`）+ `beta` 12 步（`#124`）**：修复 ComfyUI 原生 dpmpp_2m/res_multistep 硬编码 EDM `-ln(σ)` 尾段过冲，彻底铲除 `simple(shift=12)` 末步悬崖，严格 1 NFE/步；\n- **v3.3 升级版 `singlepass_12_const_safe` + SM89 零显存块内 Query 峰度小主体保护（`q_outlier_guard=0.10–0.12`）**：\n  - 彻底移除旧版 Steps 5–8 的 `u_shape_balanced(aug=0)` 中间 30 层盲区，全部稀疏步保持 `uniform(aug≥64)` + `sink_q_mode=full`；\n  - 在 Sol CUDA 核内直接以零额外显存（复用 `mPart`）计算每块尺度/纹理不变峰度 `kurt = max_t||q_t-c||² / mean_t||q_t-c||²`，自动把远景人脸/小字牌匾等高峰度块升级为精确全注意力；\n  - RTX 4060 8GB 实测 3s 原生 `1920×1088` 仅需 `9分31秒` 采样（`hc=auto→2, streaming`，零 WDDM 降速），远景动漫五官与鸟居牌匾达到蓝光级锐度！\n\n### 核心底层加速（全部内置在 `#201 ChunkedSage` 内，原生 1080p 零降分）\n1. **推荐底模（`UNETLoader`）**：`Sulphur-3_ref2va_w6a8.safetensors`（14.89 GiB，W6A8 32GB 内存零换页；亦 100% 兼容原生 W8A8 INT8 ConvRot）。\n2. **SM89 自编译双引擎 + 融合内核（`sm89_attn_engine=auto`，缺编译器自动无损降级）**：\n   - **SM89 独立双引擎注意力 DLL**：Dense `P5` (`95.6 TOPS`) + Sol 块稀疏 `FP8-PV (2C)` / 原生纯 INT8 `3-CTA (2A)` + 25-kernel 峰度小主体守卫 + 精确逐 token Pass-2 尾部 `sol_token_v2`；\n   - **W6A8 一次性 GPU INT8 解包 + Track A2 `1-GEMM` 融合头组 QKV** + **SM89 全寄存器融合 ConvRot-256 DLL**；\n   - **想更快速出 3K**：使用同目录 `workflow_sulphur3_singlepass_13mp_vsr3k_8gb.json`（`1.33MP + RelayVSR x2 detail=0.30`，3s 约 6.2 分钟直出真 3K）。\n3. **可选 `earlyCorr`（`#202 / #203` 默认 Bypass 关闭）**：二次元保持关闭最锐。\n4. **32GB 内存功耗提示**：跑 W6A8 建议去掉启动参数 `--disable-async-offload`，释放 4060 `~115W` 满血与 2-stream 异步预取。"
       }
     },
     {
@@ -1944,7 +1944,7 @@
         "singlepass_12_const_safe",
         "",
         "auto",
-        "off",
+        "dna_ref_auto",
         0.06,
         2,
         0.0,
@@ -1981,7 +1981,7 @@
         "sol_step_profile": "singlepass_12_const_safe",
         "sol_step_rules": "",
         "quant_fast_path": "auto",
-        "step_cache_mode": "off",
+        "step_cache_mode": "dna_ref_auto",
         "step_cache_threshold": 0.06,
         "step_cache_max_hits": 2,
         "teacache_budget": 0.0,

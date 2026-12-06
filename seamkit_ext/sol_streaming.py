@@ -421,6 +421,8 @@ def run_morton_chunked_sol_attn(
     defer_inv_perm: bool = False,
     sm89_attn_engine: str = "off",
     q_outlier_guard: float = 0.0,
+    q_skip_blocks: int = 0,
+    q_skip_range: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     """Run one head group through `sol_attn_chunked` without materialising Q/K/V.
 
@@ -501,6 +503,14 @@ def run_morton_chunked_sol_attn(
                 )
             yield block
 
+    eff_sink_q = None if sink_q is None else list(sink_q)
+    if q_skip_range is not None:
+        q_skip_lo, q_skip_hi = max(0, int(q_skip_range[0])), max(0, int(q_skip_range[1]))
+    else:
+        q_skip_lo, q_skip_hi = 0, max(0, int(q_skip_blocks))
+    if q_skip_lo == 0 and q_skip_hi > 0 and eff_sink_q is not None and len(eff_sink_q) >= 2:
+        eff_sink_q = [max(int(eff_sink_q[0]), q_skip_hi), max(int(eff_sink_q[1]), q_skip_hi)]
+
     if use_sm89_sol and _sm89_sol_mod is not None:
         out, km_next, vsc_next = _sm89_sol_mod.sm89_sol_attn_chunked(
             _factory,
@@ -514,12 +524,13 @@ def run_morton_chunked_sol_attn(
             topk_ratio=float(topk_ratio),
             scale=scale,
             sink_blocks=None if sink_blocks is None else list(sink_blocks),
-            sink_q=None if sink_q is None else list(sink_q),
+            sink_q=eff_sink_q,
             rope_eps=float(rope_eps),
             tail=bool(tail),
             token_aug=int(token_aug),
             engine=chosen_sm89_eng,
             q_outlier_guard=float(q_outlier_guard),
+            q_skip_range=(q_skip_lo, q_skip_hi) if q_skip_hi > q_skip_lo else None,
         )
     else:
         import comfy_kitchen.backends.cuda as cuda_backend
@@ -536,7 +547,7 @@ def run_morton_chunked_sol_attn(
             topk_ratio=float(topk_ratio),
             scale=scale,
             sink_blocks=None if sink_blocks is None else list(sink_blocks),
-            sink_q=None if sink_q is None else list(sink_q),
+            sink_q=eff_sink_q,
             rope_eps=float(rope_eps),
             tail=bool(tail),
             token_aug=int(token_aug),

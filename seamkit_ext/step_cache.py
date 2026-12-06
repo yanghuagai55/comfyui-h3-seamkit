@@ -35,7 +35,7 @@ __all__ = [
     "finish_prefetch_early",
 ]
 
-STEP_CACHE_MODES: tuple[str, ...] = ("off", "fbcache", "spectrum", "teacache")
+STEP_CACHE_MODES: tuple[str, ...] = ("off", "fbcache", "spectrum", "teacache", "dna_ref_auto", "dna_ref")
 
 
 def normalize_step_cache_mode(mode: str | None) -> str:

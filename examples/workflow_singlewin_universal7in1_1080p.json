@@ -1,5 +1,5 @@
 {
-  "id": "92f3bcab-1d26-4f48-8b8e-e8d60d8d522f",
+  "id": "d7f59849-5c5c-4a1f-9a6e-78fce3fb3205",
   "revision": 0,
   "last_node_id": 49,
   "last_link_id": 72,
@@ -20,13 +20,13 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "★ 自训版原生 1080p 直出（v3.3 开箱即用说明）",
+      "title": "★ v3.35 通用 7合1 单卡 · DaSiWa 原生 1080p 二采说明",
       "properties": {},
       "widgets_values": [
-        "# H3 单窗 · 自训保锐原生 1080p 直出（v2.8）\n\n> 无超分纯原生 `1920×1088` 极限质感；全显卡自适应 `head_chunks=0` + 四相 Shifted-Morton + `48-49` 末两层稠密双保险消缝！\n\n## 核心配置（已锁好）\n- **双路 `ChunkedSage` (`#16 / #18`)**：`head_chunks=0`（8GB 10s 自动 `hc=4`，15s 自动 `hc=14`；16GB+ 自动 `exact`）、`token_chunk_size=16384`、`sol_dense_blocks=\"48-49\"`、`rope_hf_scale=1.28`、`attn_temp_scale=1.02`。\n- **二次元 vs 真人速切**：\n  - **二次元 / `dasiwa`（默认）**：`#48` 用 `minimax_h3_sol_sharp_v2_final_stylekeep.safetensors @ 0.70`，`#15` 电影质感保持 Bypass 关闭；\n  - **真人 / 写实抗油**：把 `#48` 换成 `minimax_h3_sol_sharp_v2_final_clean.safetensors @ 0.65`，并 `Ctrl+B` 开启 `#15` 电影质感（`@ 0.35~0.42`）。\n- **常用双档速切（只需改 `#20`）**：`second_megapixels = 1.98`（原生 1080p），或改 `1.30` 配 `#18 rope_hf=1.10` 加速；拍 15s 只需改 `#20 total_seconds = 15`。\n\n## 输出路径 & 权重\n- 成片保存至 `ComfyUI/output/MiniMaxH3/H3_SelfLoRA_1080p_xxxxx-audio.mp4`。\n- 自训 LoRA 下载：`https://github.com/yanghuagai55/comfyui-h3-seamkit/releases/tag/v2.8`\n\n## v3.3 SM89 双引擎与峰度小主体保护升级（8GB 4060 满血加速 + 远景小脸防糊）\n- **SM89 独立双引擎注意力 + Track A2 + 1-GEMM QKV + 全寄存器融合 ConvRot-256**：`#16 / #18` 全部升级为 35 槽位 `accel=fast` + `sm89_attn_engine=auto`（SM89 自动走 `fp8_pv` 双 DLL，缺编译器无损回退原版）+ `sm89_l2_token_chunk=auto` (`16384→2048`)；\n- **2D 单帧 Morton + 零显存峰度小主体守卫（`qguard=0.10/0.12`）**：消除 3D 立方块推镜涂抹与旧版中层盲区，保护远景人脸/精细文字；二采末步（`σ<0.35`）自动收紧 `tau` 并补齐 `48-49` 稠密尾层；\n- **Sol-VAE 防 OOM 锁死（`#36`）**：已由 `630000/0` 调优为 `max_sol_tokens=420000, max_chunk_latents=40, overlap_blocks=3`（5s 自动整段、10s/15s 自动安全分块零 OOM）；\n- **RelayVSR 超分甜蜜点**：若含流式超分节点，默认 `detail=0.30`（彻底避免 `0.50` 导致的下巴黑边振铃与小脸发硬）。"
+        "# ★ H3 单窗 DaSiWa 二采 · T8 通用 7合1 单卡 (`208L s275`) 原生 1080p · SeamKit v3.35 8GB 版\n\n> 保留全部 **SeamKit v3.35 8GB 满血加速（SM89 双引擎 FP8-PV + `q_outlier_guard` 峰度护栏 + `dna_ref_auto` 参考源 KV 缓存 + `bf16_lora=200/200` 旋转域旁路 + `Sol-VAE SafeAVDecode` 零 OOM）**，把原有 7 张叠加 LoRA（Turbo / 武戏 / 运动修复 / 调速 / 稀疏保锐 / 胶片 / LMS）精简融合为 **唯一 1 张通用单卡 (`#14 H3_T8_Universal_208L_s275.safetensors @ 1.0`)**！\n\n## 核心配置与优势\n- **单卡 7合1 (`#14`)**：`H3_T8_Universal_208L_s275.safetensors`（200 层 DiT `r=64` + 8 层 `token_refiner r=32`，`0 adaln`），强度 **`1.0`**，一采与二采共用。\n- **8GB 零反量化快路径**：控制台打印两次 `bf16_lora=200/200`（`#16` 一采 + `#18` 二采），无 AdaLN 桥接开销，零 VBAR 反复反量化。\n- **DnA Source-KV 缓存 (`step_cache_mode=dna_ref_auto`)**：0 显存占用，多图参考或 `<Video 1>` 参考占比 ≥12% 时自动跳过参考源行提速；单图低占比自动透明旁路。\n- **纯净单卡防叠卡**：`#15 电影质感`、`#19 LMS`、`#48 旧自训保锐` 默认保持 `mode=4` 旁路，避免与 7合1 卡双重 Turbo 或双重锐化叠加。\n- **二采步数可选**：默认 3 步极速 `0.85, 0.54, 0.20, 0.0`；如需 5 步精修，可将 `#33` 改为 `0.9231, 0.8780, 0.8000, 0.6316, 0.3158, 0.0`。"
       ],
       "widgets_values_named": {
-        "text": "# H3 单窗 · 自训保锐原生 1080p 直出（v2.8）\n\n> 无超分纯原生 `1920×1088` 极限质感；全显卡自适应 `head_chunks=0` + 四相 Shifted-Morton + `48-49` 末两层稠密双保险消缝！\n\n## 核心配置（已锁好）\n- **双路 `ChunkedSage` (`#16 / #18`)**：`head_chunks=0`（8GB 10s 自动 `hc=4`，15s 自动 `hc=14`；16GB+ 自动 `exact`）、`token_chunk_size=16384`、`sol_dense_blocks=\"48-49\"`、`rope_hf_scale=1.28`、`attn_temp_scale=1.02`。\n- **二次元 vs 真人速切**：\n  - **二次元 / `dasiwa`（默认）**：`#48` 用 `minimax_h3_sol_sharp_v2_final_stylekeep.safetensors @ 0.70`，`#15` 电影质感保持 Bypass 关闭；\n  - **真人 / 写实抗油**：把 `#48` 换成 `minimax_h3_sol_sharp_v2_final_clean.safetensors @ 0.65`，并 `Ctrl+B` 开启 `#15` 电影质感（`@ 0.35~0.42`）。\n- **常用双档速切（只需改 `#20`）**：`second_megapixels = 1.98`（原生 1080p），或改 `1.30` 配 `#18 rope_hf=1.10` 加速；拍 15s 只需改 `#20 total_seconds = 15`。\n\n## 输出路径 & 权重\n- 成片保存至 `ComfyUI/output/MiniMaxH3/H3_SelfLoRA_1080p_xxxxx-audio.mp4`。\n- 自训 LoRA 下载：`https://github.com/yanghuagai55/comfyui-h3-seamkit/releases/tag/v2.8`\n\n## v3.3 SM89 双引擎与峰度小主体保护升级（8GB 4060 满血加速 + 远景小脸防糊）\n- **SM89 独立双引擎注意力 + Track A2 + 1-GEMM QKV + 全寄存器融合 ConvRot-256**：`#16 / #18` 全部升级为 35 槽位 `accel=fast` + `sm89_attn_engine=auto`（SM89 自动走 `fp8_pv` 双 DLL，缺编译器无损回退原版）+ `sm89_l2_token_chunk=auto` (`16384→2048`)；\n- **2D 单帧 Morton + 零显存峰度小主体守卫（`qguard=0.10/0.12`）**：消除 3D 立方块推镜涂抹与旧版中层盲区，保护远景人脸/精细文字；二采末步（`σ<0.35`）自动收紧 `tau` 并补齐 `48-49` 稠密尾层；\n- **Sol-VAE 防 OOM 锁死（`#36`）**：已由 `630000/0` 调优为 `max_sol_tokens=420000, max_chunk_latents=40, overlap_blocks=3`（5s 自动整段、10s/15s 自动安全分块零 OOM）；\n- **RelayVSR 超分甜蜜点**：若含流式超分节点，默认 `detail=0.30`（彻底避免 `0.50` 导致的下巴黑边振铃与小脸发硬）。"
+        "text": "# ★ H3 单窗 DaSiWa 二采 · T8 通用 7合1 单卡 (`208L s275`) 原生 1080p · SeamKit v3.35 8GB 版\n\n> 保留全部 **SeamKit v3.35 8GB 满血加速（SM89 双引擎 FP8-PV + `q_outlier_guard` 峰度护栏 + `dna_ref_auto` 参考源 KV 缓存 + `bf16_lora=200/200` 旋转域旁路 + `Sol-VAE SafeAVDecode` 零 OOM）**，把原有 7 张叠加 LoRA（Turbo / 武戏 / 运动修复 / 调速 / 稀疏保锐 / 胶片 / LMS）精简融合为 **唯一 1 张通用单卡 (`#14 H3_T8_Universal_208L_s275.safetensors @ 1.0`)**！\n\n## 核心配置与优势\n- **单卡 7合1 (`#14`)**：`H3_T8_Universal_208L_s275.safetensors`（200 层 DiT `r=64` + 8 层 `token_refiner r=32`，`0 adaln`），强度 **`1.0`**，一采与二采共用。\n- **8GB 零反量化快路径**：控制台打印两次 `bf16_lora=200/200`（`#16` 一采 + `#18` 二采），无 AdaLN 桥接开销，零 VBAR 反复反量化。\n- **DnA Source-KV 缓存 (`step_cache_mode=dna_ref_auto`)**：0 显存占用，多图参考或 `<Video 1>` 参考占比 ≥12% 时自动跳过参考源行提速；单图低占比自动透明旁路。\n- **纯净单卡防叠卡**：`#15 电影质感`、`#19 LMS`、`#48 旧自训保锐` 默认保持 `mode=4` 旁路，避免与 7合1 卡双重 Turbo 或双重锐化叠加。\n- **二采步数可选**：默认 3 步极速 `0.85, 0.54, 0.20, 0.0`；如需 5 步精修，可将 `#33` 改为 `0.9231, 0.8780, 0.8000, 0.6316, 0.3158, 0.0`。"
       },
       "color": "#1b263b",
       "bgcolor": "#0d1b2a"
@@ -82,10 +82,10 @@
         }
       },
       "widgets_values": [
-        "subject_definitions:\n<Subject 1> is the blue-haired whale-maid girl in <Picture 2>, with long wavy blue hair, whale-fin ear accessories, a blue and white maid dress with a whale emblem on the apron, white thigh-high stockings, blue Mary Jane shoes, and a large blue whale tail.\n<Subject 2> is the cozy Japanese living room in <Picture 1>, featuring warm sunlight, light wooden floors, a gray sofa with blue and yellow pillows, a wooden coffee table, a TV stand, and large glass sliding doors showing a residential street and blue sky outside.\n\nsummary:\n[reference generation] The target video is a 10-second anime-style clip featuring the whale-maid girl (<Subject 1>) doing chores in the sunlit Japanese living room (<Subject 2>).\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2]): fully_preserved - all character features including the blue hair, whale tail, and maid outfit are maintained.\n<Subject 2> (appears in [Shot 1], [Shot 2]): fully_preserved - the exact layout, furniture, and warm sunlight from the reference image are kept.\n\ndetailed_description:\nThe target video is in a high-quality anime style with soft, warm lighting, vibrant colors, and a cozy, slice-of-life atmosphere.\n[Shot 1] The scene opens in the sunlit living room (<Subject 2>) with bright sunlight casting long shadows on the wooden floor. <Subject 1> walks gracefully from the right side of the frame towards the center, her large blue whale tail swaying gently behind her. She is holding a feather duster and lightly dusting the TV stand. The camera slowly pans from left to right, following her movement. A gentle breeze blows the green curtains by the sliding glass doors.\n[Shot 2] At 00:05.000, the shot cuts to a medium close-up at the wooden coffee table. <Subject 1> (S1) places a steaming white mug onto the table. She turns her head toward the camera, her blue eyes sparkling as she gives a warm, welcoming smile. Her whale-fin ear accessories twitch slightly. The camera slowly pushes in on her face. She speaks softly: <d>[Japanese] おかえりなさい、ご主人様。</d>\n\noverall_soundscape:\nGentle morning birdsong from outside, the soft rustling of curtains in the breeze, the light footsteps of the girl on the wooden floor, the soft swish of her maid dress, and the gentle clink of the ceramic mug being placed on the wooden table.\n\nnon_diegetic_music:\nA light, cozy, and warm acoustic guitar and piano melody, playing at a slow tempo to enhance the relaxing and welcoming atmosphere."
+        "subject_definitions:\n<Subject 1> is the anime whale-maid girl whose appearance comes from <Picture 1>: very long wavy cobalt-blue hair fading to bright sky-blue at the tips, a single curved ahoge on top, large bright blue eyes, deep-blue whale-fin ears with white ruffled edges and small sky-blue bows, a white frilled maid headdress, a navy long-sleeve maid dress with a white ruffled bodice panel, a navy collar bow with a blue-and-gold gem brooch, a navy waistband with four gold buttons, a white frilled apron embroidered with a spouting blue whale, a navy pleated skirt with gold filigree trim over a white ruffled petticoat, a glossy blue two-lobed whale tail behind her skirt, white thigh-high stockings with pale blue whale-tail trim, and navy Mary Jane heeled shoes with small blue bows. She speaks as (S1) in a bright, energetic young voice.\n<Subject 2> is the young anime woman whose appearance comes from <Picture 2>: very long flowing copper-orange hair falling past her waist, calm amber-orange eyes, an orange sunflower-and-black-ribbon hair ornament with hanging white tassels on the left side of her head, a cream Victorian dress with a high ruffled lace collar, a black throat ribbon with an orange sunflower brooch, an embroidered shoulder capelet, lace-up cream forearm cuffs, a wide black corset-style waistband with hanging orange-and-black ribbons and tassels, a cream pleated skirt with orange botanical embroidery layered over dark charcoal-brown and burnt-orange under-panels with sunflower hip bows, cream lace-up heeled ankle boots, and a dark brown leather hardcover book with a gold sunburst emblem. She speaks as (S2) in a calm, poised, gentle voice.\nThe three-view layout and plain white background of <Picture 1> and <Picture 2> are reference only and never appear in the target video.\n\nsummary:\n[reference generation] The target video is a 10-second dynamic sunset anime scene on a breezy coastal observatory terrace, in which <Subject 1> from <Picture 1> catches a windblown star-chart page for <Subject 2> from <Picture 2> as dusk settles over the sea.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - her blue gradient hair, ahoge, fin ears, frilled maid headdress, navy-and-white whale apron dress, gold-trimmed skirt, blue whale tail, thigh-high stockings, and navy Mary Jane shoes stay exactly as in <Picture 1>; only pose, brisk motion, wind-tossed fabric, and sunset lighting are newly generated.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - her long copper-orange hair, sunflower-and-black-ribbon ornament, cream-and-orange Victorian dress with black corset waistband and hip bows, lace-up ankle boots, and dark brown leather book stay exactly as in <Picture 2>; only pose, motion, expression, and sunset illumination are newly generated.\n\ndetailed_description:\nThe target video features crisp theatrical anime film aesthetics: warm golden-amber sunset rim light balanced against cool twilight-indigo shadows, vibrant clean cel-shading with fine linework, natural wind dynamics, subtle lens bloom, and smooth 24fps cinematic motion.\n[Shot 1] A brisk medium-wide tracking shot moving smoothly from right to left across a sunlit stone observatory terrace high above a glittering coastal bay. A weathered stone parapet lines the background beneath drifting orange-gold clouds, and a brass astrolabe hangs beside a tall arched stone pillar. <Subject 2> stands near frame left holding her open dark brown leather book steady against a sudden gust of sea wind, her long copper hair and layered skirt streaming sideways. Sweeping into frame from the right with lively momentum, <Subject 1> pivots lightly on her heels, her cobalt hair, frilled apron, and blue whale tail swinging fluidly as she leaps half a step and snatches a fluttering cream star-chart sheet out of midair. She lands cleanly beside <Subject 2>, holding the page up triumphantly while smiling, and says as <Subject 1> (S1), <d>[Chinese] 抓到了！差点被海风吹进云层里！</d>\n[Shot 2] At 00:03.600, the camera cuts to a crisp medium close-up gently pushing in on <Subject 2> at center-left with <Subject 1>'s shoulder and blue ribbon visible in the right foreground. Warm sunset light catches <Subject 2>'s amber eyes, fluttering lashes, and orange sunflower hair ornament. She turns smoothly toward <Subject 1> with a soft, amused smile, receives the parchment chart with her right hand, tucks it neatly inside her open leather book, and closes the cover with a decisive muted thump. Looking warmly at her companion, <Subject 2> (S2) says, <d>[Chinese] 幸好你动作够快，这一页记着今晚的潮汐坐标。</d>\n[Shot 3] At 00:07.000, the shot cuts to a sweeping low-angle two-shot arcing gracefully around both girls beside the brass telescope and stone railing as the sky deepens into violet-gold dusk and tiny harbor lights begin to twinkle far below. <Subject 1> leans forward eagerly along the parapet, pointing one outstretched hand toward the glowing ocean horizon while her fin ears perk up and her whale tail flicks briskly in excitement; beside her, <Subject 2> clasps the leather book to her chest and lifts her gaze toward the emerging stars, her ribbons trailing in the evening breeze. Turning back with sparkling eyes, <Subject 1> (S1) calls out brightly, <d>[Chinese] 准备出发吧，星海快亮起来了！</d>\n\noverall_soundscape:\nBrisk coastal wind rushing across stone balustrades and billowing fabric, crisp fluttering of parchment paper, quick light footsteps on weathered stone tiles, a clean leather-bound thump as the hardcover book shuts, delicate metallic clinking of hanging brass astrolabe chimes, and the soft distant wash of ocean waves far below.\n\nnon_diegetic_music:\nAn uplifting orchestral anime film score driven by nimble acoustic guitar arpeggios, warm lyrical strings, and bright glockenspiel accents; it enters lightly with energetic momentum under Shot 1, softens into tender sustained strings during Shot 2, and swells cleanly to a luminous major-key resolution across Shot 3.\n"
       ],
       "widgets_values_named": {
-        "value": "subject_definitions:\n<Subject 1> is the blue-haired whale-maid girl in <Picture 2>, with long wavy blue hair, whale-fin ear accessories, a blue and white maid dress with a whale emblem on the apron, white thigh-high stockings, blue Mary Jane shoes, and a large blue whale tail.\n<Subject 2> is the cozy Japanese living room in <Picture 1>, featuring warm sunlight, light wooden floors, a gray sofa with blue and yellow pillows, a wooden coffee table, a TV stand, and large glass sliding doors showing a residential street and blue sky outside.\n\nsummary:\n[reference generation] The target video is a 10-second anime-style clip featuring the whale-maid girl (<Subject 1>) doing chores in the sunlit Japanese living room (<Subject 2>).\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2]): fully_preserved - all character features including the blue hair, whale tail, and maid outfit are maintained.\n<Subject 2> (appears in [Shot 1], [Shot 2]): fully_preserved - the exact layout, furniture, and warm sunlight from the reference image are kept.\n\ndetailed_description:\nThe target video is in a high-quality anime style with soft, warm lighting, vibrant colors, and a cozy, slice-of-life atmosphere.\n[Shot 1] The scene opens in the sunlit living room (<Subject 2>) with bright sunlight casting long shadows on the wooden floor. <Subject 1> walks gracefully from the right side of the frame towards the center, her large blue whale tail swaying gently behind her. She is holding a feather duster and lightly dusting the TV stand. The camera slowly pans from left to right, following her movement. A gentle breeze blows the green curtains by the sliding glass doors.\n[Shot 2] At 00:05.000, the shot cuts to a medium close-up at the wooden coffee table. <Subject 1> (S1) places a steaming white mug onto the table. She turns her head toward the camera, her blue eyes sparkling as she gives a warm, welcoming smile. Her whale-fin ear accessories twitch slightly. The camera slowly pushes in on her face. She speaks softly: <d>[Japanese] おかえりなさい、ご主人様。</d>\n\noverall_soundscape:\nGentle morning birdsong from outside, the soft rustling of curtains in the breeze, the light footsteps of the girl on the wooden floor, the soft swish of her maid dress, and the gentle clink of the ceramic mug being placed on the wooden table.\n\nnon_diegetic_music:\nA light, cozy, and warm acoustic guitar and piano melody, playing at a slow tempo to enhance the relaxing and welcoming atmosphere."
+        "value": "subject_definitions:\n<Subject 1> is the anime whale-maid girl whose appearance comes from <Picture 1>: very long wavy cobalt-blue hair fading to bright sky-blue at the tips, a single curved ahoge on top, large bright blue eyes, deep-blue whale-fin ears with white ruffled edges and small sky-blue bows, a white frilled maid headdress, a navy long-sleeve maid dress with a white ruffled bodice panel, a navy collar bow with a blue-and-gold gem brooch, a navy waistband with four gold buttons, a white frilled apron embroidered with a spouting blue whale, a navy pleated skirt with gold filigree trim over a white ruffled petticoat, a glossy blue two-lobed whale tail behind her skirt, white thigh-high stockings with pale blue whale-tail trim, and navy Mary Jane heeled shoes with small blue bows. She speaks as (S1) in a bright, energetic young voice.\n<Subject 2> is the young anime woman whose appearance comes from <Picture 2>: very long flowing copper-orange hair falling past her waist, calm amber-orange eyes, an orange sunflower-and-black-ribbon hair ornament with hanging white tassels on the left side of her head, a cream Victorian dress with a high ruffled lace collar, a black throat ribbon with an orange sunflower brooch, an embroidered shoulder capelet, lace-up cream forearm cuffs, a wide black corset-style waistband with hanging orange-and-black ribbons and tassels, a cream pleated skirt with orange botanical embroidery layered over dark charcoal-brown and burnt-orange under-panels with sunflower hip bows, cream lace-up heeled ankle boots, and a dark brown leather hardcover book with a gold sunburst emblem. She speaks as (S2) in a calm, poised, gentle voice.\nThe three-view layout and plain white background of <Picture 1> and <Picture 2> are reference only and never appear in the target video.\n\nsummary:\n[reference generation] The target video is a 10-second dynamic sunset anime scene on a breezy coastal observatory terrace, in which <Subject 1> from <Picture 1> catches a windblown star-chart page for <Subject 2> from <Picture 2> as dusk settles over the sea.\n\nretention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - her blue gradient hair, ahoge, fin ears, frilled maid headdress, navy-and-white whale apron dress, gold-trimmed skirt, blue whale tail, thigh-high stockings, and navy Mary Jane shoes stay exactly as in <Picture 1>; only pose, brisk motion, wind-tossed fabric, and sunset lighting are newly generated.\n<Subject 2> (appears in [Shot 1], [Shot 2], [Shot 3]): fully_preserved - her long copper-orange hair, sunflower-and-black-ribbon ornament, cream-and-orange Victorian dress with black corset waistband and hip bows, lace-up ankle boots, and dark brown leather book stay exactly as in <Picture 2>; only pose, motion, expression, and sunset illumination are newly generated.\n\ndetailed_description:\nThe target video features crisp theatrical anime film aesthetics: warm golden-amber sunset rim light balanced against cool twilight-indigo shadows, vibrant clean cel-shading with fine linework, natural wind dynamics, subtle lens bloom, and smooth 24fps cinematic motion.\n[Shot 1] A brisk medium-wide tracking shot moving smoothly from right to left across a sunlit stone observatory terrace high above a glittering coastal bay. A weathered stone parapet lines the background beneath drifting orange-gold clouds, and a brass astrolabe hangs beside a tall arched stone pillar. <Subject 2> stands near frame left holding her open dark brown leather book steady against a sudden gust of sea wind, her long copper hair and layered skirt streaming sideways. Sweeping into frame from the right with lively momentum, <Subject 1> pivots lightly on her heels, her cobalt hair, frilled apron, and blue whale tail swinging fluidly as she leaps half a step and snatches a fluttering cream star-chart sheet out of midair. She lands cleanly beside <Subject 2>, holding the page up triumphantly while smiling, and says as <Subject 1> (S1), <d>[Chinese] 抓到了！差点被海风吹进云层里！</d>\n[Shot 2] At 00:03.600, the camera cuts to a crisp medium close-up gently pushing in on <Subject 2> at center-left with <Subject 1>'s shoulder and blue ribbon visible in the right foreground. Warm sunset light catches <Subject 2>'s amber eyes, fluttering lashes, and orange sunflower hair ornament. She turns smoothly toward <Subject 1> with a soft, amused smile, receives the parchment chart with her right hand, tucks it neatly inside her open leather book, and closes the cover with a decisive muted thump. Looking warmly at her companion, <Subject 2> (S2) says, <d>[Chinese] 幸好你动作够快，这一页记着今晚的潮汐坐标。</d>\n[Shot 3] At 00:07.000, the shot cuts to a sweeping low-angle two-shot arcing gracefully around both girls beside the brass telescope and stone railing as the sky deepens into violet-gold dusk and tiny harbor lights begin to twinkle far below. <Subject 1> leans forward eagerly along the parapet, pointing one outstretched hand toward the glowing ocean horizon while her fin ears perk up and her whale tail flicks briskly in excitement; beside her, <Subject 2> clasps the leather book to her chest and lifts her gaze toward the emerging stars, her ribbons trailing in the evening breeze. Turning back with sparkling eyes, <Subject 1> (S1) calls out brightly, <d>[Chinese] 准备出发吧，星海快亮起来了！</d>\n\noverall_soundscape:\nBrisk coastal wind rushing across stone balustrades and billowing fabric, crisp fluttering of parchment paper, quick light footsteps on weathered stone tiles, a clean leather-bound thump as the hardcover book shuts, delicate metallic clinking of hanging brass astrolabe chimes, and the soft distant wash of ocean waves far below.\n\nnon_diegetic_music:\nAn uplifting orchestral anime film score driven by nimble acoustic guitar arpeggios, warm lyrical strings, and bright glockenspiel accents; it enters lightly with energetic momentum under Shot 1, softens into tender sustained strings during Shot 2, and swells cleanly to a luminous major-key resolution across Shot 3.\n"
       },
       "color": "#322",
       "bgcolor": "#533"
@@ -172,8 +172,8 @@
       "id": 4,
       "type": "LoadImage",
       "pos": [
-        510,
-        420
+        514.6666412353516,
+        454.666650390625
       ],
       "size": [
         280,
@@ -235,14 +235,14 @@
           "image": true,
           "upload": true
         },
-        "guhaiImageValue": "室内 (1).jpg"
+        "guhaiImageValue": "克劳德酱三视图与细节设定稿.png"
       },
       "widgets_values": [
-        "室内 (1).jpg",
+        "克劳德酱三视图与细节设定稿.png",
         "image"
       ],
       "widgets_values_named": {
-        "image": "室内 (1).jpg",
+        "image": "克劳德酱三视图与细节设定稿.png",
         "upload": "image"
       }
     },
@@ -328,8 +328,8 @@
       "id": 10,
       "type": "UNETLoader",
       "pos": [
-        860,
-        60
+        848.3200795875134,
+        26.30498110967461
       ],
       "size": [
         420,
@@ -404,8 +404,8 @@
       "id": 11,
       "type": "CLIPLoader",
       "pos": [
-        860,
-        180
+        846.1333868408205,
+        188.53333526611317
       ],
       "size": [
         420,
@@ -494,8 +494,8 @@
       "id": 12,
       "type": "VAELoader",
       "pos": [
-        860,
-        325
+        851.2000738525389,
+        317.2001043701173
       ],
       "size": [
         420,
@@ -562,8 +562,8 @@
       "id": 13,
       "type": "VAELoader",
       "pos": [
-        860,
-        420
+        855.7335690307617,
+        422.7333630371094
       ],
       "size": [
         420,
@@ -628,8 +628,8 @@
       "id": 14,
       "type": "LoraLoaderModelOnly",
       "pos": [
-        1320,
-        60
+        1332.2560939228954,
+        31.50092325752913
       ],
       "size": [
         430,
@@ -674,7 +674,7 @@
           ]
         }
       ],
-      "title": "核心 Turbo LoRA (pika_h3_flex · 一采二采共用)",
+      "title": "★ T8 通用 7合1 单卡 (208L s275 · 一采二采共用 @ 1.0 · BF16旁路)",
       "properties": {
         "cnr_id": "comfy-core",
         "ver": "0.30.0",
@@ -686,20 +686,22 @@
         }
       },
       "widgets_values": [
-        "pika_h3_flex_fl2va_v1_bf16_r.safetensors",
-        1
+        "H3_T8_Universal_208L_s275.safetensors",
+        1.0
       ],
       "widgets_values_named": {
-        "lora_name": "pika_h3_flex_fl2va_v1_bf16_r.safetensors",
-        "strength_model": 1
-      }
+        "lora_name": "H3_T8_Universal_208L_s275.safetensors",
+        "strength_model": 1.0
+      },
+      "color": "#232",
+      "bgcolor": "#353"
     },
     {
       "id": 15,
       "type": "LoraLoaderModelOnly",
       "pos": [
-        1320,
-        180
+        1298.7211853330296,
+        165.35452342141207
       ],
       "size": [
         470.1333984375,
@@ -744,7 +746,7 @@
           ]
         }
       ],
-      "title": "★ [去油胶片·二次元默认Bypass/真人Ctrl+B开] 真实电影质感V0.1 @ 0.42 (保留adaln压制漆光)",
+      "title": "★ [去油胶片·已启用] 真实电影质感V0.1 @ 0.42 (保留adaln压制漆光)",
       "properties": {
         "cnr_id": "comfy-core",
         "ver": "0.30.0",
@@ -774,7 +776,7 @@
         520
       ],
       "size": [
-        420,
+        479.929296875,
         418
       ],
       "flags": {},
@@ -1095,7 +1097,7 @@
         0.0,
         "exact_kv_and_rows",
         12288,
-        "",
+        "48-49",
         0.9,
         0.0,
         1.0,
@@ -1111,7 +1113,7 @@
         "custom",
         "0.0:sched=uniform,min_aug=64,sink_q=full,qguard=0.10",
         "auto",
-        "off",
+        "dna_ref_auto",
         0.06,
         2,
         0.0,
@@ -1132,7 +1134,7 @@
         "sol_topk_ratio": 0.0,
         "sol_sink_mode": "exact_kv_and_rows",
         "sol_min_tokens": 12288,
-        "sol_dense_blocks": "",
+        "sol_dense_blocks": "48-49",
         "sol_max_sigma": 0.9,
         "sol_min_sigma": 0.0,
         "rope_hf_scale": 1.0,
@@ -1148,7 +1150,7 @@
         "sol_step_profile": "custom",
         "sol_step_rules": "0.0:sched=uniform,min_aug=64,sink_q=full,qguard=0.10",
         "quant_fast_path": "auto",
-        "step_cache_mode": "off",
+        "step_cache_mode": "dna_ref_auto",
         "step_cache_threshold": 0.06,
         "step_cache_max_hits": 2,
         "teacache_budget": 0.0,
@@ -1165,8 +1167,8 @@
       "id": 17,
       "type": "ModelAttentionBackend",
       "pos": [
-        1320,
-        300
+        1331.0192871093748,
+        284.0220225941052
       ],
       "size": [
         430,
@@ -1230,15 +1232,15 @@
       "id": 18,
       "type": "MiniMaxH3ChunkedSageAttentionPatch",
       "pos": [
-        1320,
-        635
+        1296.5047541199604,
+        696.5020049825667
       ],
       "size": [
-        430,
+        620.5594359342716,
         418
       ],
       "flags": {},
-      "order": 27,
+      "order": 26,
       "mode": 0,
       "inputs": [
         {
@@ -1550,12 +1552,12 @@
         16384,
         true,
         "sol_attn_sparse",
-        1.4,
+        1.35,
         64,
         0.0,
         "exact_kv_and_rows",
         12288,
-        "",
+        "48-49",
         0.95,
         0.0,
         1.28,
@@ -1571,7 +1573,7 @@
         "custom",
         "0.35:sched=uniform,min_aug=64,sink_q=full,qguard=0.10; 0.0:dtau=-0.20,tau_min=1.00,min_aug=64,sched=uniform,dense=48-49,sink_q=full,qguard=0.12",
         "auto",
-        "off",
+        "dna_ref_auto",
         0.06,
         2,
         0.0,
@@ -1587,12 +1589,12 @@
         "token_chunk_size": 16384,
         "chunk_io_layers": true,
         "attention_mode": "sol_attn_sparse",
-        "sol_tau": 1.4,
+        "sol_tau": 1.35,
         "sol_token_aug": 64,
         "sol_topk_ratio": 0.0,
         "sol_sink_mode": "exact_kv_and_rows",
         "sol_min_tokens": 12288,
-        "sol_dense_blocks": "",
+        "sol_dense_blocks": "48-49",
         "sol_max_sigma": 0.95,
         "sol_min_sigma": 0.0,
         "rope_hf_scale": 1.28,
@@ -1608,7 +1610,7 @@
         "sol_step_profile": "custom",
         "sol_step_rules": "0.35:sched=uniform,min_aug=64,sink_q=full,qguard=0.10; 0.0:dtau=-0.20,tau_min=1.00,min_aug=64,sched=uniform,dense=48-49,sink_q=full,qguard=0.12",
         "quant_fast_path": "auto",
-        "step_cache_mode": "off",
+        "step_cache_mode": "dna_ref_auto",
         "step_cache_threshold": 0.06,
         "step_cache_max_hits": 2,
         "teacache_budget": 0.0,
@@ -1625,15 +1627,15 @@
       "id": 19,
       "type": "LoraLoaderModelOnly",
       "pos": [
-        1320,
-        395
+        1317.2452059659092,
+        413.7327436967329
       ],
       "size": [
         430,
         86
       ],
       "flags": {},
-      "order": 23,
+      "order": 22,
       "mode": 4,
       "inputs": [
         {
@@ -1888,7 +1890,7 @@
         "16:9 (Widescreen)",
         false,
         false,
-        "sharp2k_10s",
+        "t8_univ208l_10s",
         "",
         17
       ],
@@ -1900,7 +1902,7 @@
         "aspect_ratio": "16:9 (Widescreen)",
         "green_screen_mode": false,
         "use_cache": false,
-        "cache_key": "sharp2k_10s",
+        "cache_key": "t8_univ208l_10s",
         "cache_path": "",
         "boundary_search_frames": 17
       }
@@ -1909,8 +1911,8 @@
       "id": 21,
       "type": "MiniMaxH3HardCutPass2Plan",
       "pos": [
-        1320,
-        1140
+        1304.973699396307,
+        1167.0473763962418
       ],
       "size": [
         430,
@@ -2521,7 +2523,7 @@
         195
       ],
       "flags": {},
-      "order": 22,
+      "order": 23,
       "mode": 0,
       "inputs": [
         {
@@ -2650,7 +2652,7 @@
         62
       ],
       "flags": {},
-      "order": 24,
+      "order": 25,
       "mode": 0,
       "inputs": [
         {
@@ -2758,7 +2760,7 @@
         346
       ],
       "flags": {},
-      "order": 26,
+      "order": 27,
       "mode": 0,
       "inputs": [
         {
@@ -2832,8 +2834,8 @@
       "id": 31,
       "type": "MiniMaxH3AudioConditioningT8",
       "pos": [
-        1820,
-        950
+        1809.1454683434656,
+        1015.664871479818
       ],
       "size": [
         430,
@@ -3177,8 +3179,8 @@
       "id": 32,
       "type": "MiniMaxH3DualClockSamplerT8",
       "pos": [
-        2290,
-        950
+        2305.719555328199,
+        967.148658146289
       ],
       "size": [
         340.1275390625,
@@ -3506,8 +3508,8 @@
       "id": 36,
       "type": "MiniMaxH3SafeAVDecode",
       "pos": [
-        2700,
-        1020
+        2705.4546508789062,
+        994.5454711914062
       ],
       "size": [
         417.24375,
@@ -3621,7 +3623,7 @@
       ],
       "size": [
         420.705078125,
-        334
+        575.0662109375
       ],
       "flags": {},
       "order": 33,
@@ -3781,7 +3783,7 @@
       "widgets_values": {
         "frame_rate": 24,
         "loop_count": 0,
-        "filename_prefix": "MiniMaxH3/H3_SelfLoRA_1080p",
+        "filename_prefix": "MiniMaxH3/H3_SingleWin_T8Universal208L_1080p",
         "format": "video/h264-mp4",
         "pix_fmt": "yuv420p",
         "crf": 15,
@@ -3792,13 +3794,29 @@
         "videopreview": {
           "hidden": false,
           "paused": false,
-          "params": {}
+          "params": {
+            "filename": "H3_SelfLoRA_1080p_00006-audio.mp4",
+            "subfolder": "MiniMaxH3",
+            "type": "output",
+            "format": "video/h264-mp4",
+            "frame_rate": 24,
+            "workflow": "H3_SelfLoRA_1080p_00006.png",
+            "fullpath": "D:\\共享\\MiniMaxH3\\H3_SelfLoRA_1080p_00006-audio.mp4",
+            "metadata": {
+              "kind": "video",
+              "width": 1920,
+              "height": 1088,
+              "duration": 15.083333333333334,
+              "fps": 24,
+              "frame_count": 362
+            }
+          }
         }
       },
       "widgets_values_named": {
         "frame_rate": 24,
         "loop_count": 0,
-        "filename_prefix": "MiniMaxH3/H3_SelfLoRA_1080p",
+        "filename_prefix": "MiniMaxH3/H3_SingleWin_T8Universal208L_1080p",
         "format": "video/h264-mp4",
         "pix_fmt": "yuv420p",
         "crf": 15,
@@ -3809,7 +3827,23 @@
         "videopreview": {
           "hidden": false,
           "paused": false,
-          "params": {}
+          "params": {
+            "filename": "H3_SelfLoRA_1080p_00006-audio.mp4",
+            "subfolder": "MiniMaxH3",
+            "type": "output",
+            "format": "video/h264-mp4",
+            "frame_rate": 24,
+            "workflow": "H3_SelfLoRA_1080p_00006.png",
+            "fullpath": "D:\\共享\\MiniMaxH3\\H3_SelfLoRA_1080p_00006-audio.mp4",
+            "metadata": {
+              "kind": "video",
+              "width": 1920,
+              "height": 1088,
+              "duration": 15.083333333333334,
+              "fps": 24,
+              "frame_count": 362
+            }
+          }
         }
       },
       "color": "#1b4332",
@@ -3819,16 +3853,16 @@
       "id": 48,
       "type": "LoraLoaderModelOnly",
       "pos": [
-        1320,
-        515
+        1332.0210354387252,
+        540.2442490758979
       ],
       "size": [
-        430,
-        86
+        482.67734375,
+        82
       ],
       "flags": {},
-      "order": 25,
-      "mode": 0,
+      "order": 24,
+      "mode": 4,
       "inputs": [
         {
           "localized_name": "模型",
@@ -3865,7 +3899,7 @@
           ]
         }
       ],
-      "title": "★ [主用·已启用] 自训锐化 stylekeep @ 0.70 (二次元默认 / 真人换 clean)",
+      "title": "[已默认旁路·纯净验货] 原自训稀疏保锐 LoRA (勿与7合1同时开启初测)",
       "properties": {
         "cnr_id": "comfy-core",
         "ver": "0.30.0",
@@ -3882,7 +3916,7 @@
       ],
       "widgets_values_named": {
         "lora_name": "minimax_h3_sol_sharp_v2_9_action_stylekeep.safetensors",
-        "strength_model": 0.55
+        "strength_model": 0.7
       },
       "color": "#1b4332",
       "bgcolor": "#2d6a4f"
@@ -3903,13 +3937,13 @@
       "mode": 0,
       "inputs": [],
       "outputs": [],
-      "title": "★ 快捷对照口诀",
+      "title": "★ v3.35 通用单卡口诀",
       "properties": {},
       "widgets_values": [
-        "### 原生 1080p 速查口诀（v2.8）\n\n1. **控制台核对**：应打印两次 `bf16_lora=200/200`（`#16` 一采 + `#18` 二采）。\n2. **二次元/真人切换**：二次元保持 `#48 stylekeep @ 0.70` + `#15 Bypass`；真人换 `#48 clean @ 0.65` + 开启 `#15` 电影质感。\n3. **防 32GB 内存换页**：跑 10s/15s 时尽量关闭高占内存浏览器标签（若报 `hostbuf_grow` 请运行 `tools/pinned_memory_patch.py` 选 `stable`）。\n4. **成品目录**：`ComfyUI/output/MiniMaxH3/H3_SelfLoRA_1080p_xxxxx-audio.mp4`。"
+        "### v3.35 通用 7合1 单卡使用口诀\n\n1. **控制台核对**：应打印两次 `bf16_lora=200/200`（`#16` 一采 + `#18` 二采），且因本卡 `0 adaln`，无任何 AdaLN 桥接开销。\n2. **唯一主力卡 `#14`**：固定 `H3_T8_Universal_208L_s275.safetensors @ 1.0`（一采二采共用，文戏/武戏/多图全通吃）。\n3. **严禁误开冗余旧卡**：`#48` / `#15` / `#19` 均已默认旁路（`mode=4`），避免与 7合1 重复叠卡！"
       ],
       "widgets_values_named": {
-        "text": "### 原生 1080p 速查口诀（v2.8）\n\n1. **控制台核对**：应打印两次 `bf16_lora=200/200`（`#16` 一采 + `#18` 二采）。\n2. **二次元/真人切换**：二次元保持 `#48 stylekeep @ 0.70` + `#15 Bypass`；真人换 `#48 clean @ 0.65` + 开启 `#15` 电影质感。\n3. **防 32GB 内存换页**：跑 10s/15s 时尽量关闭高占内存浏览器标签（若报 `hostbuf_grow` 请运行 `tools/pinned_memory_patch.py` 选 `stable`）。\n4. **成品目录**：`ComfyUI/output/MiniMaxH3/H3_SelfLoRA_1080p_xxxxx-audio.mp4`。"
+        "text": "### v3.35 通用 7合1 单卡使用口诀\n\n1. **控制台核对**：应打印两次 `bf16_lora=200/200`（`#16` 一采 + `#18` 二采），且因本卡 `0 adaln`，无任何 AdaLN 桥接开销。\n2. **唯一主力卡 `#14`**：固定 `H3_T8_Universal_208L_s275.safetensors @ 1.0`（一采二采共用，文戏/武戏/多图全通吃）。\n3. **严禁误开冗余旧卡**：`#48` / `#15` / `#19` 均已默认旁路（`mode=4`），避免与 7合1 重复叠卡！"
       },
       "color": "#233",
       "bgcolor": "#263238"
@@ -4438,10 +4472,10 @@
   "config": {},
   "extra": {
     "ds": {
-      "scale": 1,
+      "scale": 1.0152559799477074,
       "offset": [
-        -2137.4005935224786,
-        -644.5323084500319
+        -939.8039130349524,
+        -75.7263985199819
       ]
     },
     "seamkit_workflow_meta": {

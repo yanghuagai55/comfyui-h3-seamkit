@@ -2693,6 +2693,50 @@ __global__ void zero_u32_kernel(uint32_t* __restrict__ dst, size_t n_words) {
     if (i < n_words) dst[i] = 0u;
 }
 
+__global__ void prep_mask_q_prefix_thr_kernel(
+    float* __restrict__ thr,
+    int NQ,
+    int skip_qb_start,
+    int skip_qb_end)
+{
+    const int h = (int)blockIdx.x;
+    const int lo = max(0, skip_qb_start);
+    const int hi = min(NQ, skip_qb_end);
+    float* thr_h = thr + (size_t)h * NQ;
+    for (int qb = lo + (int)threadIdx.x; qb < hi; qb += (int)blockDim.x) {
+        thr_h[qb] = 1e30f;
+    }
+}
+
+__global__ void post_zero_q_prefix_counts_kernel(
+    int32_t* __restrict__ cnt,
+    int32_t* __restrict__ tokCnt,
+    float* __restrict__ lPart,
+    int NQ,
+    int NG,
+    int skip_qb_start,
+    int skip_qb_end,
+    int has_tok)
+{
+    const int h = (int)blockIdx.x;
+    const int lo_q = max(0, skip_qb_start);
+    const int hi_q = min(NQ, skip_qb_end);
+    int32_t* cnt_h = cnt + (size_t)h * NQ;
+    float* l_h = lPart + (size_t)h * NQ;
+    for (int qb = lo_q + (int)threadIdx.x; qb < hi_q; qb += (int)blockDim.x) {
+        cnt_h[qb] = 0;
+        l_h[qb] = 0.0f;
+    }
+    if (has_tok && tokCnt != nullptr) {
+        const int lo_g = max(0, (lo_q + 3) >> 2);
+        const int hi_g = min(NG, hi_q >> 2);
+        int32_t* tc_h = tokCnt + (size_t)h * NG;
+        for (int g = lo_g + (int)threadIdx.x; g < hi_g; g += (int)blockDim.x) {
+            tc_h[g] = 0;
+        }
+    }
+}
+
 __global__ void copy_f32_kernel(float* __restrict__ dst, const float* __restrict__ src, size_t n) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
@@ -2882,6 +2926,27 @@ H3_SOL_API int h3_sm89_sol_apply_q_outlier_guard(
         (const float*)(w + p.mPart), (float*)(w + p.thr),
         p.NQ, sink_q_start, sink_q_end, exact_frac, tight_mult);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -8;
+}
+
+H3_SOL_API int h3_sm89_sol_mask_q_prefix(
+    void* workspace, int T, int H, int n_tok,
+    int skip_qb_start, int skip_qb_end, int phase, void* stream_ptr) {
+    if (!workspace || T <= 0 || H <= 0) return -1;
+    if (skip_qb_end <= skip_qb_start || skip_qb_end <= 0) return 0;
+    const sm89_sol::Plan p(T, H, n_tok);
+    char* w = reinterpret_cast<char*>(workspace);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (phase == 0) {
+        sm89_sol::prep_mask_q_prefix_thr_kernel<<<H, 256, 0, stream>>>(
+            (float*)(w + p.thr), p.NQ, skip_qb_start, skip_qb_end);
+    } else {
+        sm89_sol::post_zero_q_prefix_counts_kernel<<<H, 256, 0, stream>>>(
+            (int32_t*)(w + p.cnt),
+            n_tok > 0 ? (int32_t*)(w + p.tokCnt) : nullptr,
+            (float*)(w + p.lPart),
+            p.NQ, p.NG, skip_qb_start, skip_qb_end, n_tok > 0 ? 1 : 0);
+    }
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -9;
 }
 
 H3_SOL_API int h3_sm89_sol_route_and_token(

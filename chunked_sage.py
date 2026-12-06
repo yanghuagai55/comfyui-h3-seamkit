@@ -98,6 +98,7 @@ try:
     from .seamkit_ext import wddm_guard as _seamkit_wddm
     from .seamkit_ext import step_schedule as _seamkit_step
     from .seamkit_ext import step_cache as _seamkit_cache
+    from .seamkit_ext import dna_ref_cache as _seamkit_dna
     from .seamkit_ext import quant_fast_ops as _seamkit_quant
     from .seamkit_ext import progressive_res as _seamkit_prog
     from .seamkit_ext import fused_convrot_ops as _seamkit_fused_convrot
@@ -120,6 +121,7 @@ except ImportError:  # flat import (standalone scripts / tests loading chunked_s
     from seamkit_ext import wddm_guard as _seamkit_wddm  # type: ignore[no-redef]
     from seamkit_ext import step_schedule as _seamkit_step  # type: ignore[no-redef]
     from seamkit_ext import step_cache as _seamkit_cache  # type: ignore[no-redef]
+    from seamkit_ext import dna_ref_cache as _seamkit_dna  # type: ignore[no-redef]
     from seamkit_ext import quant_fast_ops as _seamkit_quant  # type: ignore[no-redef]
     from seamkit_ext import progressive_res as _seamkit_prog  # type: ignore[no-redef]
     from seamkit_ext import fused_convrot_ops as _seamkit_fused_convrot  # type: ignore[no-redef]
@@ -989,6 +991,121 @@ def _make_qkv_chunk_fn(
     return _chunk
 
 
+def _make_dna_capture_a2_chunk_fn(
+    base_chunk_fn,
+    dna_step,
+    block_idx: int,
+    hs: int,
+    he: int,
+    g: int,
+    head_dim: int,
+):
+    """Wrap a Track A2 chunk callback to capture pre-QKNorm/pre-RoPE `(K_raw, V_raw)` on `[ref_start, ref_end)`."""
+    width = int(g) * int(head_dim)
+    rs = int(dna_step.ref_start)
+    re = int(dna_step.ref_end)
+    seen_chunks: set[tuple[int, int]] = set()
+
+    def _chunk(rows, t0: int, t1: int) -> torch.Tensor:
+        fused = base_chunk_fn(rows, t0, t1)
+        it0, it1 = int(t0), int(t1)
+        if it1 > rs and it0 < re:
+            key = (it0, it1)
+            if key not in seen_chunks:
+                seen_chunks.add(key)
+                m = it1 - it0
+                k_chunk = fused[:, width : 2 * width].view(m, g, head_dim)
+                v_chunk = fused[:, 2 * width :].view(m, g, head_dim)
+                dna_step.store_raw_kv_chunk(block_idx, hs, he, it0, k_chunk, v_chunk)
+        return fused
+
+    return _chunk
+
+
+def _make_dna_hit_a2_chunk_fn_int8(
+    x_qdata_act: torch.Tensor,
+    x_scale_act: torch.Tensor,
+    qkv_mid_act: torch.Tensor | None,
+    w_grp: torch.Tensor,
+    ws_grp: torch.Tensor,
+    b_grp: torch.Tensor | None,
+    qkv_b_grp_t: torch.Tensor | None,
+    dtype: torch.dtype,
+    dna_step,
+    block_idx: int,
+    hs: int,
+    he: int,
+    g: int,
+    head_dim: int,
+    *,
+    pre_permuted_x: bool = False,
+):
+    """DnA HIT Track A2 chunk producer (INT8): zero QKV GEMM on cached `[ref_start, ref_end)`."""
+    width = int(g) * int(head_dim)
+    rs = int(dna_step.ref_start)
+    re = int(dna_step.ref_end)
+    ref_span = re - rs
+    device = x_qdata_act.device
+
+    def _run_gemm_act(a0: int, a1: int, act_rows: torch.Tensor | None) -> torch.Tensor:
+        if act_rows is None:
+            xq_c = x_qdata_act[a0:a1]
+            xs_c = x_scale_act[a0:a1]
+            mid_c = None if qkv_mid_act is None else qkv_mid_act[a0:a1]
+        else:
+            xq_c = x_qdata_act.index_select(0, act_rows)
+            xs_c = x_scale_act.index_select(0, act_rows)
+            mid_c = None if qkv_mid_act is None else qkv_mid_act.index_select(0, act_rows)
+        out_c = _int8_gemm_prequant(xq_c, xs_c, w_grp, ws_grp, dtype, b_grp)
+        if mid_c is not None and qkv_b_grp_t is not None:
+            torch.addmm(out_c, mid_c, qkv_b_grp_t, beta=1.0, alpha=1.0, out=out_c)
+        return out_c
+
+    def _chunk(rows, t0: int, t1: int) -> torch.Tensor:
+        it0, it1 = int(t0), int(t1)
+        m = it1 - it0
+        # Fast path 1: pure target chunk (majority of video chunks) -> single 1-GEMM, zero extra alloc
+        if it0 >= re:
+            if pre_permuted_x or rows is None:
+                return _run_gemm_act(it0 - ref_span, it1 - ref_span, None)
+            return _run_gemm_act(0, 0, rows - ref_span)
+        # Fast path 2: pure cached ref chunk -> ZERO GEMMs!
+        if it0 >= rs and it1 <= re:
+            fused = torch.empty((m, 3 * width), dtype=dtype, device=device)
+            fused[:, :width].zero_()
+            k_ref, v_ref = dna_step.load_raw_kv(block_idx, hs, he, device, dtype, t0=it0, t1=it1)
+            fused[:, width : 2 * width] = k_ref.reshape(m, width)
+            fused[:, 2 * width :] = v_ref.reshape(m, width)
+            return fused
+        # Fast path 3: pure live text chunk
+        if it1 <= rs:
+            return _run_gemm_act(it0, it1, None)
+        # Boundary chunk straddling text / ref / target
+        fused = torch.empty((m, 3 * width), dtype=dtype, device=device)
+        if it0 < rs:
+            n_txt = min(it1, rs) - it0
+            fused[:n_txt] = _run_gemm_act(it0, it0 + n_txt, None)
+        ov0 = max(it0, rs)
+        ov1 = min(it1, re)
+        if ov1 > ov0:
+            s0 = ov0 - it0
+            s1 = ov1 - it0
+            fused[s0:s1, :width].zero_()
+            k_ref, v_ref = dna_step.load_raw_kv(block_idx, hs, he, device, dtype, t0=ov0, t1=ov1)
+            fused[s0:s1, width : 2 * width] = k_ref.reshape(ov1 - ov0, width)
+            fused[s0:s1, 2 * width :] = v_ref.reshape(ov1 - ov0, width)
+        if it1 > re:
+            tg0 = max(it0, re)
+            s0 = tg0 - it0
+            if pre_permuted_x or rows is None:
+                fused[s0:] = _run_gemm_act(tg0 - ref_span, it1 - ref_span, None)
+            else:
+                fused[s0:] = _run_gemm_act(0, 0, rows[s0:] - ref_span)
+        return fused
+
+    return _chunk
+
+
 def _attend_group_streaming(
     sol_ctx: dict,
     block_idx: int | None,
@@ -1003,6 +1120,7 @@ def _attend_group_streaming(
     dtype: torch.dtype,
     head_start: int | None = None,
     defer_inv_perm: bool = False,
+    q_skip_range: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     """Track A2: one head group through `sol_attn_chunked` with Morton-before-QKV."""
     sol_tau, sol_aug = _resolve_sol_layer_params(sol_ctx, block_idx)
@@ -1052,6 +1170,7 @@ def _attend_group_streaming(
         defer_inv_perm=defer_inv_perm,
         sm89_attn_engine=str(sol_ctx.get("sm89_attn_engine", "off") or "off"),
         q_outlier_guard=float(sol_ctx.get("q_outlier_guard", 0.0) or 0.0),
+        q_skip_range=q_skip_range,
     )
 
 
@@ -1065,6 +1184,7 @@ def _attend_group(
     attn_temp_scale: float = 1.0,
     dense_attn_backend: str = "sage_sm89_fp8",
     sm89_attn_engine: str = "off",
+    q_skip_range: tuple[int, int] | None = None,
 ) -> torch.Tensor:
     """Dispatch one head group `[1, S, g, 128]` to Sol-Attn (SM89 custom or stock ck) or dense Sage."""
     if isinstance(q_g, list):
@@ -1089,6 +1209,7 @@ def _attend_group(
         and q_g.is_cuda
         and q_g.dtype in (torch.bfloat16, torch.float16)
         and q_g.shape[-1] == 128
+        and int(q_g.shape[1]) == int(k_g.shape[1])
         and (_sol_attn_available or can_use_sm89_sol)
     ):
         v_g = make_v_fn()
@@ -1128,8 +1249,12 @@ def _attend_group(
                 token_aug=sol_aug,
                 engine=eff_sm89_eng,
                 q_outlier_guard=float(sol_ctx.get("q_outlier_guard", 0.0) or 0.0),
+                q_skip_range=q_skip_range,
             )
         else:
+            sq_list = list(sol_ctx["sink_q"])
+            if q_skip_range is not None and q_skip_range[0] == 0 and q_skip_range[1] > 0 and len(sq_list) >= 2:
+                sq_list = [max(int(sq_list[0]), int(q_skip_range[1])), max(int(sq_list[1]), int(q_skip_range[1]))]
             o_g = _ck.sol_attn(
                 q_g,
                 k_g,
@@ -1138,7 +1263,7 @@ def _attend_group(
                 scale=sol_scale,
                 topk_ratio=sol_ctx["topk_ratio"],
                 sink_blocks=list(sol_ctx["sink_blocks"]),
-                sink_q=list(sol_ctx["sink_q"]),
+                sink_q=sq_list,
                 key_bias=sol_kb,
                 tail=True,
                 token_aug=sol_aug,
@@ -1544,6 +1669,7 @@ def _make_chunked_run_blocks(
     head_chunks: int = 0,
     out_proj_mode: str = "auto",
     step_cache: _seamkit_cache.H3StepCache | None = None,
+    dna_cache: _seamkit_dna.DnaRefKVCache | None = None,
     dense_attn_backend: str = "sage_sm89_fp8",
     sm89_attn_engine: str = "off",
 ):
@@ -1788,8 +1914,43 @@ def _make_chunked_run_blocks(
         prev_wddm = transformer_options.pop("_chunked_sage_wddm_guard", None)
         if wddm is not None:
             transformer_options["_chunked_sage_wddm_guard"] = wddm
+        prev_dna = transformer_options.pop("_chunked_sage_dna_step", None)
+        dna_step = None
         try:
             blocks_replace = (transformer_options.get("patches_replace") or {}).get("dit") or {}
+            if dna_cache is not None and blocks and not blocks_replace:
+                _sig_t_d = transformer_options.get("sigmas")
+                _cur_sig_d = (
+                    float(_sig_t_d.flatten()[0].item())
+                    if (_sig_t_d is not None and torch.is_tensor(_sig_t_d) and _sig_t_d.numel() > 0)
+                    else None
+                )
+                dna_step = dna_cache.begin_step(
+                    h,
+                    layout,
+                    cur_sigma=_cur_sig_d,
+                    sample_sigmas=transformer_options.get("sample_sigmas"),
+                    num_blocks=len(blocks),
+                    heads=int(blocks[0].attn.heads),
+                    head_dim=int(blocks[0].attn.head_dim),
+                )
+                if dna_step is not None:
+                    transformer_options["_chunked_sage_dna_step"] = dna_step
+                    _sig_lbl = f"σ={_cur_sig_d:.4f}" if _cur_sig_d is not None else "σ=?"
+                    if dna_step.is_capture:
+                        print(
+                            f"[SeamKit] DnA Ref-KV CAPTURE step {dna_step.step_idx + 1}/{dna_step.total_steps} ({_sig_lbl}) | "
+                            f"ref=[{dna_step.ref_start}:{dna_step.ref_end}) ({dna_step.ref_span:,}/{s:,} = {dna_step.ref_ratio * 100:.1f}%) | "
+                            f"INT8 {dna_step.storage_kind.upper()} {dna_step.cache_gib:.2f} GiB (0 VRAM)",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[SeamKit] DnA Ref-KV HIT step {dna_step.step_idx + 1}/{dna_step.total_steps} ({_sig_lbl}) | "
+                            f"跳过 {dna_step.ref_span:,}/{s:,} ({dna_step.ref_ratio * 100:.1f}%) 参考源行 + "
+                            f"Q-blocks [{dna_step.q_skip_range[0]}:{dna_step.q_skip_range[1]}) | text[0:{dna_step.ref_start}) 全活",
+                            flush=True,
+                        )
             use_step_cache = (
                 step_cache is not None
                 and len(blocks) >= 2
@@ -1851,7 +2012,13 @@ def _make_chunked_run_blocks(
                     va, vb, inv_dev = active_morton
                     if torch.is_tensor(h) and h.ndim == 2 and h.shape[0] >= vb:
                         _permute_span_inplace(h, va, vb, inv_dev)
+            if dna_cache is not None and dna_step is not None:
+                dna_cache.finish_step(dna_step)
         finally:
+            if prev_dna is None:
+                transformer_options.pop("_chunked_sage_dna_step", None)
+            else:
+                transformer_options["_chunked_sage_dna_step"] = prev_dna
             if prev_wddm is None:
                 transformer_options.pop("_chunked_sage_wddm_guard", None)
             else:
@@ -2135,6 +2302,7 @@ def _staged_sageattn_nhd(
         and k is not None
         and k.dtype == torch.bfloat16
         and int(q.shape[0]) == 1
+        and int(q.shape[1]) == int(k.shape[1])
         and int(head_dim) == 128
         and _seamkit_sm89_sage.is_available()
     ):
@@ -2893,6 +3061,68 @@ def _apply_qk_norm_rope(attn, q_g: torch.Tensor, k_g: torch.Tensor, rope_freqs, 
     return attn.q_norm(q_g), attn.k_norm(k_g)
 
 
+def _apply_k_norm_rope_single(attn, k_slice: torch.Tensor, rope_slice, kw, rot_dim: int) -> torch.Tensor:
+    """Apply K-RMSNorm + split-half partial RoPE to `[1, M, g, D]` (0.0 max diff vs ck.rms_rope_split_half)."""
+    if rope_slice is None:
+        return attn.k_norm(k_slice)
+    k_n = F.rms_norm(k_slice, attn.k_norm.normalized_shape, kw, attn.k_norm.eps)
+    if rot_dim > 0:
+        half = rot_dim // 2
+        kr = k_n[..., :rot_dim].float()
+        x0, x1 = kr[..., :half], kr[..., half:]
+        cf = rope_slice[..., 0, 0].float()
+        sf = rope_slice[..., 1, 0].float()
+        k_n[..., :half] = (x0 * cf - x1 * sf).to(k_n.dtype)
+        k_n[..., half:rot_dim] = (x0 * sf + x1 * cf).to(k_n.dtype)
+    return k_n
+
+
+def _apply_qk_norm_rope_dna(
+    attn,
+    q_act: torch.Tensor,
+    k_full: torch.Tensor,
+    rope_freqs,
+    qw,
+    kw,
+    rot_dim: int,
+    ref_start: int,
+    ref_end: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Asymmetric QKNorm+RoPE for DnA HIT dense blocks: `q_act=[text; target]`, `k_full=[text; ref; target]`."""
+    rs, re = int(ref_start), int(ref_end)
+    if rs > 0:
+        q_txt = q_act[:, :rs]
+        k_txt = k_full[:, :rs]
+        rf_txt = rope_freqs[:, :rs] if rope_freqs is not None else None
+        q_t, k_t = _apply_qk_norm_rope(
+            attn,
+            q_txt if q_txt.is_contiguous() else q_txt.contiguous(),
+            k_txt if k_txt.is_contiguous() else k_txt.contiguous(),
+            rf_txt, qw, kw, rot_dim,
+        )
+        if q_t is not q_txt:
+            q_act[:, :rs] = q_t
+        if k_t is not k_txt:
+            k_full[:, :rs] = k_t
+    if re > rs:
+        rf_ref = rope_freqs[:, rs:re] if rope_freqs is not None else None
+        k_full[:, rs:re] = _apply_k_norm_rope_single(attn, k_full[:, rs:re], rf_ref, kw, rot_dim)
+    q_tgt = q_act[:, rs:]
+    k_tgt = k_full[:, re:]
+    rf_tgt = rope_freqs[:, re:] if rope_freqs is not None else None
+    q_u, k_u = _apply_qk_norm_rope(
+        attn,
+        q_tgt if q_tgt.is_contiguous() else q_tgt.contiguous(),
+        k_tgt if k_tgt.is_contiguous() else k_tgt.contiguous(),
+        rf_tgt, qw, kw, rot_dim,
+    )
+    if q_u is not q_tgt:
+        q_act[:, rs:] = q_u
+    if k_u is not k_tgt:
+        k_full[:, re:] = k_u
+    return q_act, k_full
+
+
 # ---------------------------------------------------------------------------
 # Core chunked attention & fused block forwards
 # ---------------------------------------------------------------------------
@@ -3105,6 +3335,7 @@ def _run_chunked_attention_int8(
     enable_quant_fast_path: bool = True,
     dense_attn_backend: str = "sage_sm89_fp8",
     sm89_attn_engine: str = "off",
+    dna_step=None,
 ) -> None:
     """INT8 TensorWise ConvRot fast path: fused RMS-AdaLN-Gather-ConvRot + 1-GEMM A2 QKV + CUTLASS residual epilogue."""
     s, hidden = x.shape
@@ -3114,27 +3345,39 @@ def _run_chunked_attention_int8(
     head_dim = attn.head_dim
     inner = heads * head_dim
 
+    dna_hit = bool(dna_step is not None and dna_step.is_hit and block_idx is not None)
+    dna_cap = bool(dna_step is not None and dna_step.is_capture and block_idx is not None)
+    rs = int(dna_step.ref_start) if (dna_hit or dna_cap) else 0
+    re = int(dna_step.ref_end) if (dna_hit or dna_cap) else 0
+    ref_span = re - rs
+    s_tgt = (s - re) if dna_hit else s
+    s_act = (rs + s_tgt) if dna_hit else s
+    mod_text = _slice_mod_segments(mod_segments, 0, rs) if (dna_hit and rs > 0) else None
+    mod_tgt = _slice_mod_segments(mod_segments, re, s) if dna_hit else mod_segments
+    x_dst = x[re:s] if dna_hit else x
+    dna_q_skip = dna_step.q_skip_range if dna_hit else None
+
     qkv_qdata = w_qkv._qdata
     qkv_scale = w_qkv._params.scale
     qkv_convrot = bool(getattr(w_qkv._params, "convrot", False))
     qkv_gs = int(getattr(w_qkv._params, "convrot_groupsize", 256))
 
-    x_qdata = torch.empty((s, hidden), dtype=torch.int8, device=device)
-    x_scale = torch.empty((s, 1), dtype=torch.float32, device=device)
+    x_qdata = torch.empty((s_act, hidden), dtype=torch.int8, device=device)
+    x_scale = torch.empty((s_act, 1), dtype=torch.float32, device=device)
 
     use_rot_qkv = qkv_convrot and qkv_gs == 256 and qkv_rot_pair is not None
     if use_rot_qkv:
         qkv_packed = None
         qkv_b_cat, qkv_a_rot = qkv_rot_pair
         qkv_a_cat = None
-        qkv_mid = torch.empty((s, qkv_a_rot.shape[0]), dtype=dtype, device=device)
+        qkv_mid = torch.empty((s_act, qkv_a_rot.shape[0]), dtype=dtype, device=device)
     else:
         qkv_a_rot = None
         qkv_packed = _prepare_lora_packed(qkv_loras, device, dtype)
         qkv_b_cat = qkv_packed[0] if qkv_packed is not None else None
         qkv_a_cat = qkv_packed[1] if qkv_packed is not None else None
         qkv_mid = (
-            torch.empty((s, qkv_a_cat.shape[0]), dtype=dtype, device=device)
+            torch.empty((s_act, qkv_a_cat.shape[0]), dtype=dtype, device=device)
             if qkv_a_cat is not None
             else None
         )
@@ -3158,63 +3401,32 @@ def _run_chunked_attention_int8(
                 a2_row_perm = _a2_row_perm(sol_ctx, a2_phase, fwd, a2_va, a2_vb, s)
                 a2_inv_perm = sol_ctx["shift_rel_inv"][a2_phase]
 
+    eff_sm89_eng_blk = str(
+        (sol_ctx.get("sm89_attn_engine") if sol_ctx is not None else None)
+        or sm89_attn_engine
+        or "off"
+    )
+    will_use_sol = bool(
+        sol_ctx is not None
+        and (block_idx is None or block_idx not in sol_ctx["dense_blocks"])
+        and x.is_cuda
+        and dtype in (torch.bfloat16, torch.float16)
+        and head_dim == 128
+        and (
+            _sol_attn_available
+            or (eff_sm89_eng_blk != "off" and dtype == torch.bfloat16 and _seamkit_sm89_sol.is_available())
+        )
+    )
+
     use_fused_rms = eff_mode == "streaming"
     pre_permuted_x = False
     with _cast_rmsnorm_once(block.norm1, x) as nw1:
         eff_scale1, shift1_cast = _prepare_rms_adaln_tables(nw1, scale_msa, shift_msa, dtype)
-        can_fused_norm1 = (
-            (a2_on or use_fused_rms)
-            and x.is_cuda
-            and dtype == torch.bfloat16
-            and qkv_convrot
-            and qkv_gs == 256
-            and qkv_a_cat is None
-            and hidden % 256 == 0
-            and _seamkit_fused_convrot.is_available()
-            and hidden <= _seamkit_fused_convrot.cuda_max_k()
-        )
-        fused_norm1_done = False
-        if can_fused_norm1:
-            gather_full = a2_row_perm if a2_on else None
-            mod_row_map, uniform_mod, mod_ok = _build_mod_row_map(
-                mod_segments,
-                s,
-                device,
-                row_perm=gather_full,
-                cache_ctx=sol_ctx,
-                phase=a2_phase if gather_full is not None else 0,
-            )
-            if mod_ok:
-                fused_norm1_done = True
-                u_mod = 0 if uniform_mod is None else int(uniform_mod)
-                for t0 in range(0, s, token_chunk):
-                    t1 = min(t0 + token_chunk, s)
-                    gr_c = None if gather_full is None else gather_full[t0:t1]
-                    mr_c = None if mod_row_map is None else mod_row_map[t0:t1]
-                    src_x = x if gr_c is not None else x[t0:t1]
-                    res_q = _seamkit_fused_convrot.fused_rms_adaln_gather_convrot256_int8(
-                        src_x,
-                        eff_scale1,
-                        shift1_cast,
-                        block.norm1.eps,
-                        mod_row_idx=mr_c,
-                        uniform_mod_row=u_mod,
-                        gather_rows=gr_c,
-                        q_out=x_qdata[t0:t1],
-                        s_out=x_scale[t0:t1],
-                    )
-                    if res_q is None:
-                        fused_norm1_done = False
-                        break
-                    if use_rot_qkv:
-                        rot_int8_lora_down(x_qdata[t0:t1], x_scale[t0:t1], qkv_a_rot, out=qkv_mid[t0:t1])
-                if fused_norm1_done:
-                    pre_permuted_x = bool(a2_on)
-
-        if not fused_norm1_done:
-            for t0 in range(0, s, token_chunk):
-                t1 = min(t0 + token_chunk, s)
-                sub_segs = _slice_mod_segments(mod_segments, t0, t1)
+        if dna_hit and rs > 0:
+            # Live text prefix `[0:rs)` (tiny ~32-150 tokens, identity order, always time-varying `t_v`)
+            for t0 in range(0, rs, token_chunk):
+                t1 = min(t0 + token_chunk, rs)
+                sub_segs = _slice_mod_segments(mod_text, t0, t1)
                 h_c = _rms_adaln_chunk(
                     x[t0:t1], block.norm1.normalized_shape, nw1, block.norm1.eps,
                     shift_msa, scale_msa, eff_scale1, shift1_cast, sub_segs,
@@ -3230,7 +3442,102 @@ def _run_chunked_attention_int8(
                     _quantize_int8_convrot_into(h_c, x_qdata[t0:t1], x_scale[t0:t1], qkv_convrot, qkv_gs)
                     del h_c
 
-    # Release qkv `A` / `A_rot` matrix immediately; only `(qkv_mid [S,R], qkv_b_cat [21504,R])` needed below
+        can_fused_norm1 = (
+            (a2_on or use_fused_rms)
+            and x.is_cuda
+            and dtype == torch.bfloat16
+            and qkv_convrot
+            and qkv_gs == 256
+            and qkv_a_cat is None
+            and hidden % 256 == 0
+            and _seamkit_fused_convrot.is_available()
+            and hidden <= _seamkit_fused_convrot.cuda_max_k()
+        )
+        fused_norm1_done = False
+        src_off = re if dna_hit else 0
+        dst_off = rs if dna_hit else 0
+        if can_fused_norm1:
+            if dna_hit:
+                gather_full = a2_row_perm[re:s] if (a2_on and a2_row_perm is not None) else None
+                mod_row_perm = (gather_full - re) if gather_full is not None else None
+            else:
+                gather_full = a2_row_perm if a2_on else None
+                mod_row_perm = gather_full
+            mod_row_map, uniform_mod, mod_ok = _build_mod_row_map(
+                mod_tgt,
+                s_tgt,
+                device,
+                row_perm=mod_row_perm,
+                cache_ctx=sol_ctx,
+                phase=a2_phase if mod_row_perm is not None else 0,
+            )
+            if mod_ok:
+                fused_norm1_done = True
+                u_mod = 0 if uniform_mod is None else int(uniform_mod)
+                for t0 in range(0, s_tgt, token_chunk):
+                    t1 = min(t0 + token_chunk, s_tgt)
+                    gr_c = None if gather_full is None else gather_full[t0:t1]
+                    mr_c = None if mod_row_map is None else mod_row_map[t0:t1]
+                    src_x = x if gr_c is not None else x[src_off + t0 : src_off + t1]
+                    res_q = _seamkit_fused_convrot.fused_rms_adaln_gather_convrot256_int8(
+                        src_x,
+                        eff_scale1,
+                        shift1_cast,
+                        block.norm1.eps,
+                        mod_row_idx=mr_c,
+                        uniform_mod_row=u_mod,
+                        gather_rows=gr_c,
+                        q_out=x_qdata[dst_off + t0 : dst_off + t1],
+                        s_out=x_scale[dst_off + t0 : dst_off + t1],
+                    )
+                    if res_q is None:
+                        fused_norm1_done = False
+                        break
+                    if use_rot_qkv:
+                        rot_int8_lora_down(
+                            x_qdata[dst_off + t0 : dst_off + t1],
+                            x_scale[dst_off + t0 : dst_off + t1],
+                            qkv_a_rot,
+                            out=qkv_mid[dst_off + t0 : dst_off + t1],
+                        )
+                if fused_norm1_done:
+                    pre_permuted_x = bool(a2_on)
+
+        if not fused_norm1_done:
+            for t0 in range(0, s_tgt, token_chunk):
+                t1 = min(t0 + token_chunk, s_tgt)
+                sub_segs = _slice_mod_segments(mod_tgt, t0, t1)
+                h_c = _rms_adaln_chunk(
+                    x[src_off + t0 : src_off + t1], block.norm1.normalized_shape, nw1, block.norm1.eps,
+                    shift_msa, scale_msa, eff_scale1, shift1_cast, sub_segs,
+                    use_fused_rms=use_fused_rms,
+                )
+                if use_rot_qkv:
+                    _quantize_int8_convrot_into(
+                        h_c,
+                        x_qdata[dst_off + t0 : dst_off + t1],
+                        x_scale[dst_off + t0 : dst_off + t1],
+                        qkv_convrot, qkv_gs,
+                    )
+                    del h_c
+                    rot_int8_lora_down(
+                        x_qdata[dst_off + t0 : dst_off + t1],
+                        x_scale[dst_off + t0 : dst_off + t1],
+                        qkv_a_rot,
+                        out=qkv_mid[dst_off + t0 : dst_off + t1],
+                    )
+                else:
+                    if qkv_mid is not None:
+                        qkv_mid[dst_off + t0 : dst_off + t1] = F.linear(h_c, qkv_a_cat)
+                    _quantize_int8_convrot_into(
+                        h_c,
+                        x_qdata[dst_off + t0 : dst_off + t1],
+                        x_scale[dst_off + t0 : dst_off + t1],
+                        qkv_convrot, qkv_gs,
+                    )
+                    del h_c
+
+    # Release qkv `A` / `A_rot` matrix immediately; only `(qkv_mid [S_act,R], qkv_b_cat [21504,R])` needed below
     del qkv_a_cat, qkv_a_rot, qkv_packed
 
     def _add_qkv_lora_inplace(buf_2d: torch.Tensor, r0: int, r1: int) -> None:
@@ -3251,6 +3558,124 @@ def _run_chunked_attention_int8(
     def _slice_bias(bias_t, r0, r1):
         return bias_t[r0:r1] if bias_t is not None else None
 
+    def _run_int8_group(hs: int, he: int, g: int, c0: int, c1: int, defer_inv: bool) -> torch.Tensor:
+        if a2_on:
+            w_grp, ws_grp, b_grp, qkv_b_grp_t = _build_a2_qkv_group_weights(
+                qkv_qdata, qkv_scale, b_qkv, qkv_b_cat, inner, c0, c1
+            )
+            if dna_hit:
+                chunk_fn = _make_dna_hit_a2_chunk_fn_int8(
+                    x_qdata, x_scale, qkv_mid, w_grp, ws_grp, b_grp, qkv_b_grp_t,
+                    dtype, dna_step, block_idx, hs, he, g, head_dim,
+                    pre_permuted_x=pre_permuted_x,
+                )
+            else:
+                chunk_fn = _make_qkv_chunk_fn_1gemm(
+                    x_qdata, x_scale, qkv_mid, w_grp, ws_grp, b_grp, qkv_b_grp_t,
+                    dtype, pre_permuted_x=pre_permuted_x,
+                )
+                if dna_cap:
+                    chunk_fn = _make_dna_capture_a2_chunk_fn(
+                        chunk_fn, dna_step, block_idx, hs, he, g, head_dim
+                    )
+            o_g = _attend_group_streaming(
+                sol_ctx, block_idx, attn_temp_scale, rope_freqs, attn.q_norm.eps,
+                (qw, kw), chunk_fn, s, g, c0, dtype, head_start=hs,
+                defer_inv_perm=defer_inv,
+                q_skip_range=dna_q_skip,
+            )
+            del w_grp, ws_grp, b_grp, qkv_b_grp_t
+            return o_g
+
+        q_g_2d = _int8_gemm_prequant(
+            x_qdata, x_scale, qkv_qdata[c0:c1], _slice_scale(qkv_scale, c0, c1),
+            dtype, _slice_bias(b_qkv, c0, c1),
+        )
+        _add_qkv_lora_inplace(q_g_2d, c0, c1)
+        k_g_2d = _int8_gemm_prequant(
+            x_qdata, x_scale, qkv_qdata[inner + c0 : inner + c1],
+            _slice_scale(qkv_scale, inner + c0, inner + c1),
+            dtype, _slice_bias(b_qkv, inner + c0, inner + c1),
+        )
+        _add_qkv_lora_inplace(k_g_2d, inner + c0, inner + c1)
+
+        if dna_hit:
+            k_full = torch.empty((1, s, g, head_dim), dtype=dtype, device=device)
+            if rs > 0:
+                k_full[0, :rs] = k_g_2d[:rs].view(rs, g, head_dim)
+            k_full[0, rs:re] = dna_step.load_raw_k(block_idx, hs, he, device, dtype)
+            k_full[0, re:] = k_g_2d[rs:].view(s_tgt, g, head_dim)
+            del k_g_2d
+
+            if will_use_sol:
+                q_full = torch.zeros((1, s, g, head_dim), dtype=dtype, device=device)
+                if rs > 0:
+                    q_full[0, :rs] = q_g_2d[:rs].view(rs, g, head_dim)
+                q_full[0, re:] = q_g_2d[rs:].view(s_tgt, g, head_dim)
+                del q_g_2d
+                q_g, k_g = _apply_qk_norm_rope(attn, q_full, k_full, rope_freqs, qw, kw, rot_dim)
+            else:
+                q_g, k_g = _apply_qk_norm_rope_dna(
+                    attn, q_g_2d.view(1, s_act, g, head_dim), k_full, rope_freqs, qw, kw, rot_dim, rs, re
+                )
+                del q_g_2d
+            _qk_box = [q_g, k_g]
+            del q_g, k_g, k_full
+
+            def _make_v_hit(_c0=c0, _c1=c1, _g=g, _hs=hs, _he=he):
+                v_act_2d = _int8_gemm_prequant(
+                    x_qdata, x_scale, qkv_qdata[2 * inner + _c0 : 2 * inner + _c1],
+                    _slice_scale(qkv_scale, 2 * inner + _c0, 2 * inner + _c1),
+                    dtype, _slice_bias(b_qkv, 2 * inner + _c0, 2 * inner + _c1),
+                )
+                _add_qkv_lora_inplace(v_act_2d, 2 * inner + _c0, 2 * inner + _c1)
+                v_full = torch.empty((1, s, _g, head_dim), dtype=dtype, device=device)
+                if rs > 0:
+                    v_full[0, :rs] = v_act_2d[:rs].view(rs, _g, head_dim)
+                v_full[0, rs:re] = dna_step.load_raw_v(block_idx, _hs, _he, device, dtype)
+                v_full[0, re:] = v_act_2d[rs:].view(s_tgt, _g, head_dim)
+                del v_act_2d
+                return v_full
+
+            o_g = _attend_group(
+                _qk_box, None, _make_v_hit, dtype, sol_ctx, block_idx,
+                attn_temp_scale=attn_temp_scale,
+                dense_attn_backend=dense_attn_backend,
+                sm89_attn_engine=sm89_attn_engine,
+                q_skip_range=dna_q_skip,
+            )
+            del _qk_box
+            return o_g
+
+        if dna_cap:
+            dna_step.store_raw_k(block_idx, hs, he, k_g_2d[rs:re].view(ref_span, g, head_dim))
+        q_g, k_g = _apply_qk_norm_rope(
+            attn, q_g_2d.view(1, s, g, head_dim), k_g_2d.view(1, s, g, head_dim),
+            rope_freqs, qw, kw, rot_dim,
+        )
+        _qk_box = [q_g, k_g]
+        del q_g, k_g, q_g_2d, k_g_2d
+
+        def _make_v(_c0=c0, _c1=c1, _g=g, _hs=hs, _he=he):
+            v_2d = _int8_gemm_prequant(
+                x_qdata, x_scale, qkv_qdata[2 * inner + _c0 : 2 * inner + _c1],
+                _slice_scale(qkv_scale, 2 * inner + _c0, 2 * inner + _c1),
+                dtype, _slice_bias(b_qkv, 2 * inner + _c0, 2 * inner + _c1),
+            )
+            _add_qkv_lora_inplace(v_2d, 2 * inner + _c0, 2 * inner + _c1)
+            if dna_cap:
+                dna_step.store_raw_v(block_idx, _hs, _he, v_2d[rs:re].view(ref_span, _g, head_dim))
+            return v_2d.view(1, s, _g, head_dim)
+
+        o_g = _attend_group(
+            _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
+            attn_temp_scale=attn_temp_scale,
+            dense_attn_backend=dense_attn_backend,
+            sm89_attn_engine=sm89_attn_engine,
+        )
+        del _qk_box
+        return o_g
+
     if eff_mode == "streaming":
         with _cast_linear_once(attn.out_proj, device, dtype) as (w_out, b_out):
             if enable_quant_fast_path and _seamkit_quant.can_decode_w4a8_to_int8(w_out):
@@ -3269,7 +3694,7 @@ def _run_chunked_attention_int8(
                 out_b_cat = out_packed[0] if out_packed is not None else None
                 out_a_cat = out_packed[1] if out_packed is not None else None
                 out_mid = (
-                    torch.zeros((s, out_a_cat.shape[0]), dtype=dtype, device=device)
+                    torch.zeros((s_act, out_a_cat.shape[0]), dtype=dtype, device=device)
                     if out_a_cat is not None
                     else None
                 )
@@ -3292,6 +3717,7 @@ def _run_chunked_attention_int8(
                 # (eliminates `_permute_nhd_span_inplace` on phases 1, 2, 3).
                 can_defer_inv = (
                     a2_on
+                    and not dna_hit
                     and a2_inv_perm is not None
                     and out_is_int8
                     and out_convrot
@@ -3313,9 +3739,82 @@ def _run_chunked_attention_int8(
                 )
 
                 pending_os: list[torch.Tensor] = []
+                pending_os_txt: list[torch.Tensor] = []
                 pending_c0: int | None = None
                 pending_c1: int = 0
                 flushed_batches = 0
+
+                def _flush_span(os_list: list[torch.Tensor], dst_x: torch.Tensor, dst_len: int, dst_mod, w_out_g, out_scale, b_group, b_group_arg, defer_rows) -> None:
+                    if out_is_int8:
+                        if len(os_list) == 1:
+                            o_single = os_list[0]
+                            if defer_rows is not None:
+                                k_grp = int(o_single.shape[1])
+                                max_m_out = min(dst_len, token_chunk)
+                                q_seg_buf = torch.empty((max_m_out, k_grp), dtype=torch.int8, device=device)
+                                s_seg_buf = torch.empty((max_m_out, 1), dtype=torch.float32, device=device)
+                                for t0 in range(0, dst_len, token_chunk):
+                                    t1 = min(t0 + token_chunk, dst_len)
+                                    m_c = t1 - t0
+                                    sub_segs = _slice_mod_segments(dst_mod, t0, t1)
+                                    q_sl = q_seg_buf[:m_c]
+                                    s_sl = s_seg_buf[:m_c]
+                                    res_o = _seamkit_fused_convrot.fused_gather_convrot256_int8(
+                                        o_single,
+                                        gather_rows=defer_rows[t0:t1],
+                                        q_out=q_sl,
+                                        s_out=s_sl,
+                                    )
+                                    if res_o is not None:
+                                        _int8_linear_residual_inplace(
+                                            q_sl, w_out_g, out_scale, ws_out_cutlass, b_group_arg, b_group,
+                                            out_convrot, out_gs, dst_x[t0:t1], gate_msa, gate_msa_cast, sub_segs,
+                                            prequant_scale=s_sl,
+                                        )
+                                    else:
+                                        o_gath = o_single.index_select(0, defer_rows[t0:t1])
+                                        _int8_linear_residual_inplace(
+                                            o_gath, w_out_g, out_scale, ws_out_cutlass, b_group_arg, b_group,
+                                            out_convrot, out_gs, dst_x[t0:t1], gate_msa, gate_msa_cast, sub_segs,
+                                        )
+                                        del o_gath
+                                del q_seg_buf, s_seg_buf
+                            else:
+                                for t0 in range(0, dst_len, token_chunk):
+                                    t1 = min(t0 + token_chunk, dst_len)
+                                    sub_segs = _slice_mod_segments(dst_mod, t0, t1)
+                                    _int8_linear_residual_inplace(
+                                        o_single[t0:t1], w_out_g, out_scale, ws_out_cutlass, b_group_arg, b_group,
+                                        out_convrot, out_gs, dst_x[t0:t1], gate_msa, gate_msa_cast, sub_segs,
+                                    )
+                        else:
+                            for t0 in range(0, dst_len, token_chunk):
+                                t1 = min(t0 + token_chunk, dst_len)
+                                sub_segs = _slice_mod_segments(dst_mod, t0, t1)
+                                o_cat = torch.cat([p[t0:t1] for p in os_list], dim=1)
+                                _int8_linear_residual_inplace(
+                                    o_cat, w_out_g, out_scale, ws_out_cutlass, b_group_arg, b_group,
+                                    out_convrot, out_gs, dst_x[t0:t1], gate_msa, gate_msa_cast, sub_segs,
+                                )
+                                del o_cat
+                    else:
+                        if len(os_list) == 1:
+                            o_single = os_list[0]
+                            for t0 in range(0, dst_len, token_chunk):
+                                t1 = min(t0 + token_chunk, dst_len)
+                                sub_segs = _slice_mod_segments(dst_mod, t0, t1)
+                                proj_c = F.linear(o_single[t0:t1], w_out_g, b_group)
+                                _mod_gate(dst_x[t0:t1], gate_msa, proj_c, sub_segs)
+                                del proj_c
+                        else:
+                            for t0 in range(0, dst_len, token_chunk):
+                                t1 = min(t0 + token_chunk, dst_len)
+                                sub_segs = _slice_mod_segments(dst_mod, t0, t1)
+                                o_cat = torch.cat([p[t0:t1] for p in os_list], dim=1)
+                                proj_c = F.linear(o_cat, w_out_g, b_group)
+                                del o_cat
+                                _mod_gate(dst_x[t0:t1], gate_msa, proj_c, sub_segs)
+                                del proj_c
 
                 def _flush_pending_out() -> None:
                     nonlocal pending_c0, pending_c1, flushed_batches
@@ -3327,81 +3826,18 @@ def _run_chunked_attention_int8(
                     if out_is_int8:
                         w_out_g = w_out._qdata[:, bc0:bc1].contiguous()
                         out_scale = w_out._params.scale
-                        if len(pending_os) == 1:
-                            o_single = pending_os[0]
-                            if can_defer_inv and a2_inv_rows is not None:
-                                k_grp = int(o_single.shape[1])
-                                max_m_out = min(s, token_chunk)
-                                q_seg_buf = torch.empty((max_m_out, k_grp), dtype=torch.int8, device=device)
-                                s_seg_buf = torch.empty((max_m_out, 1), dtype=torch.float32, device=device)
-                                for t0 in range(0, s, token_chunk):
-                                    t1 = min(t0 + token_chunk, s)
-                                    m_c = t1 - t0
-                                    sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-                                    q_sl = q_seg_buf[:m_c]
-                                    s_sl = s_seg_buf[:m_c]
-                                    res_o = _seamkit_fused_convrot.fused_gather_convrot256_int8(
-                                        o_single,
-                                        gather_rows=a2_inv_rows[t0:t1],
-                                        q_out=q_sl,
-                                        s_out=s_sl,
-                                    )
-                                    if res_o is not None:
-                                        _int8_linear_residual_inplace(
-                                            q_sl, w_out_g, out_scale, ws_out_cutlass, b_group_arg, b_group,
-                                            out_convrot, out_gs, x[t0:t1], gate_msa, gate_msa_cast, sub_segs,
-                                            prequant_scale=s_sl,
-                                        )
-                                    else:
-                                        o_gath = o_single.index_select(0, a2_inv_rows[t0:t1])
-                                        _int8_linear_residual_inplace(
-                                            o_gath, w_out_g, out_scale, ws_out_cutlass, b_group_arg, b_group,
-                                            out_convrot, out_gs, x[t0:t1], gate_msa, gate_msa_cast, sub_segs,
-                                        )
-                                        del o_gath
-                                del q_seg_buf, s_seg_buf
-                            else:
-                                for t0 in range(0, s, token_chunk):
-                                    t1 = min(t0 + token_chunk, s)
-                                    sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-                                    _int8_linear_residual_inplace(
-                                        o_single[t0:t1], w_out_g, out_scale, ws_out_cutlass, b_group_arg, b_group,
-                                        out_convrot, out_gs, x[t0:t1], gate_msa, gate_msa_cast, sub_segs,
-                                    )
-                        else:
-                            # Chunk-wise horizontal cat keeps scratch <= ~32 MiB while cutting 2.38 GiB
-                            # residual `x` HBM read-modify-writes by 2x-3x and widening CUTLASS INT8 K!
-                            for t0 in range(0, s, token_chunk):
-                                t1 = min(t0 + token_chunk, s)
-                                sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-                                o_cat = torch.cat([p[t0:t1] for p in pending_os], dim=1)
-                                _int8_linear_residual_inplace(
-                                    o_cat, w_out_g, out_scale, ws_out_cutlass, b_group_arg, b_group,
-                                    out_convrot, out_gs, x[t0:t1], gate_msa, gate_msa_cast, sub_segs,
-                                )
-                                del o_cat
-                        del w_out_g
                     else:
                         w_out_g = w_out[:, bc0:bc1]
-                        if len(pending_os) == 1:
-                            o_single = pending_os[0]
-                            for t0 in range(0, s, token_chunk):
-                                t1 = min(t0 + token_chunk, s)
-                                sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-                                proj_c = F.linear(o_single[t0:t1], w_out_g, b_group)
-                                _mod_gate(x[t0:t1], gate_msa, proj_c, sub_segs)
-                                del proj_c
-                        else:
-                            for t0 in range(0, s, token_chunk):
-                                t1 = min(t0 + token_chunk, s)
-                                sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-                                o_cat = torch.cat([p[t0:t1] for p in pending_os], dim=1)
-                                proj_c = F.linear(o_cat, w_out_g, b_group)
-                                del o_cat
-                                _mod_gate(x[t0:t1], gate_msa, proj_c, sub_segs)
-                                del proj_c
-                        del w_out_g
+                        out_scale = None
+                    if pending_os_txt:
+                        _flush_span(pending_os_txt, x[:rs], rs, mod_text, w_out_g, out_scale, b_group, b_group_arg, None)
+                    _flush_span(
+                        pending_os, x_dst, s_tgt, mod_tgt, w_out_g, out_scale, b_group, b_group_arg,
+                        a2_inv_rows if can_defer_inv else None,
+                    )
+                    del w_out_g
                     pending_os.clear()
+                    pending_os_txt.clear()
                     pending_c0 = None
                     flushed_batches += 1
 
@@ -3411,65 +3847,28 @@ def _run_chunked_attention_int8(
                 for g_idx, g in enumerate(group_sizes):
                     he = hs + g
                     c0, c1 = hs * head_dim, he * head_dim
-                    if a2_on:
-                        w_grp, ws_grp, b_grp, qkv_b_grp_t = _build_a2_qkv_group_weights(
-                            qkv_qdata, qkv_scale, b_qkv, qkv_b_cat, inner, c0, c1
-                        )
-                        o_g = _attend_group_streaming(
-                            sol_ctx, block_idx, attn_temp_scale, rope_freqs, attn.q_norm.eps,
-                            (qw, kw),
-                            _make_qkv_chunk_fn_1gemm(
-                                x_qdata, x_scale, qkv_mid, w_grp, ws_grp, b_grp, qkv_b_grp_t,
-                                dtype, pre_permuted_x=pre_permuted_x,
-                            ),
-                            s, g, c0, dtype, head_start=hs,
-                            defer_inv_perm=can_defer_inv,
-                        )
-                        del w_grp, ws_grp, b_grp, qkv_b_grp_t
+                    o_g = _run_int8_group(hs, he, g, c0, c1, can_defer_inv)
+                    width_g = g * head_dim
+                    if dna_hit:
+                        l_o = int(o_g.shape[1])
+                        o_txt_2d = o_g[0, :rs].view(rs, width_g) if rs > 0 else None
+                        o_tgt_2d = o_g[0, re:].view(s_tgt, width_g) if l_o == s else o_g[0, rs:].view(s_tgt, width_g)
                     else:
-                        q_g_2d = _int8_gemm_prequant(
-                            x_qdata, x_scale, qkv_qdata[c0:c1], _slice_scale(qkv_scale, c0, c1),
-                            dtype, _slice_bias(b_qkv, c0, c1),
-                        )
-                        _add_qkv_lora_inplace(q_g_2d, c0, c1)
-                        k_g_2d = _int8_gemm_prequant(
-                            x_qdata, x_scale, qkv_qdata[inner + c0 : inner + c1],
-                            _slice_scale(qkv_scale, inner + c0, inner + c1),
-                            dtype, _slice_bias(b_qkv, inner + c0, inner + c1),
-                        )
-                        _add_qkv_lora_inplace(k_g_2d, inner + c0, inner + c1)
-                        q_g, k_g = _apply_qk_norm_rope(
-                            attn, q_g_2d.view(1, s, g, head_dim), k_g_2d.view(1, s, g, head_dim),
-                            rope_freqs, qw, kw, rot_dim,
-                        )
-                        _qk_box = [q_g, k_g]
-                        del q_g, k_g, q_g_2d, k_g_2d
-
-                        def _make_v(_c0=c0, _c1=c1, _g=g):
-                            v_2d = _int8_gemm_prequant(
-                                x_qdata, x_scale, qkv_qdata[2 * inner + _c0 : 2 * inner + _c1],
-                                _slice_scale(qkv_scale, 2 * inner + _c0, 2 * inner + _c1),
-                                dtype, _slice_bias(b_qkv, 2 * inner + _c0, 2 * inner + _c1),
-                            )
-                            _add_qkv_lora_inplace(v_2d, 2 * inner + _c0, 2 * inner + _c1)
-                            return v_2d.view(1, s, _g, head_dim)
-
-                        o_g = _attend_group(
-                            _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
-                            attn_temp_scale=attn_temp_scale,
-                            dense_attn_backend=dense_attn_backend,
-                            sm89_attn_engine=sm89_attn_engine,
-                        )
-                        del _qk_box
-                    o_g_2d = o_g.view(s, g * head_dim)
+                        o_txt_2d = None
+                        o_tgt_2d = o_g.view(s, width_g)
                     del o_g
                     if out_mid is not None:
-                        torch.addmm(out_mid, o_g_2d, out_a_cat[:, c0:c1].t(), beta=1.0, alpha=1.0, out=out_mid)
+                        if o_txt_2d is not None:
+                            torch.addmm(out_mid[:rs], o_txt_2d, out_a_cat[:, c0:c1].t(), beta=1.0, alpha=1.0, out=out_mid[:rs])
+                        mid_dst = out_mid[rs:] if dna_hit else out_mid
+                        torch.addmm(mid_dst, o_tgt_2d, out_a_cat[:, c0:c1].t(), beta=1.0, alpha=1.0, out=mid_dst)
                     if pending_c0 is None:
                         pending_c0 = c0
                     pending_c1 = c1
-                    pending_os.append(o_g_2d)
-                    del o_g_2d
+                    if o_txt_2d is not None:
+                        pending_os_txt.append(o_txt_2d)
+                    pending_os.append(o_tgt_2d)
+                    del o_txt_2d, o_tgt_2d
                     if len(pending_os) >= eff_out_merge or g_idx == n_grp_total - 1:
                         _flush_pending_out()
                     hs = he
@@ -3478,71 +3877,33 @@ def _run_chunked_attention_int8(
                 # Apply out_proj LoRA up-projection ONCE via gated addmm directly into residual x
                 if out_mid is not None:
                     gated_b_cache: dict[int, torch.Tensor] = {}
+                    if dna_hit and rs > 0:
+                        _add_gated_lora_mid_residual_inplace(
+                            x[:rs], out_mid[:rs], out_b_cat, gate_msa, gate_msa_cast, mod_text, gated_b_cache
+                        )
                     _add_gated_lora_mid_residual_inplace(
-                        x, out_mid, out_b_cat, gate_msa, gate_msa_cast, mod_segments, gated_b_cache
+                        x_dst, out_mid[rs:] if dna_hit else out_mid, out_b_cat, gate_msa, gate_msa_cast, mod_tgt, gated_b_cache
                     )
                     del out_mid, out_b_cat, gated_b_cache
                 return
 
     # Exact mode (Option 1): 100.00% bit-identical to stock KJ SageAttention2++
     group_sizes = _split_heads_even(heads, head_chunks, 0, head_dim)
-    out = torch.empty((s, inner), dtype=dtype, device=device)
-    out_nhd = out.view(1, s, heads, head_dim)
+    out = torch.empty((s_act, inner), dtype=dtype, device=device)
+    out_nhd = out.view(1, s_act, heads, head_dim)
 
     hs = 0
     for g in group_sizes:
         he = hs + g
         c0, c1 = hs * head_dim, he * head_dim
-        if a2_on:
-            w_grp, ws_grp, b_grp, qkv_b_grp_t = _build_a2_qkv_group_weights(
-                qkv_qdata, qkv_scale, b_qkv, qkv_b_cat, inner, c0, c1
-            )
-            out_nhd[:, :, hs:he] = _attend_group_streaming(
-                sol_ctx, block_idx, attn_temp_scale, rope_freqs, attn.q_norm.eps,
-                (qw, kw),
-                _make_qkv_chunk_fn_1gemm(
-                    x_qdata, x_scale, qkv_mid, w_grp, ws_grp, b_grp, qkv_b_grp_t,
-                    dtype, pre_permuted_x=pre_permuted_x,
-                ),
-                s, g, c0, dtype, head_start=hs,
-            )
-            del w_grp, ws_grp, b_grp, qkv_b_grp_t
-            hs = he
-            continue
-        q_g_2d = _int8_gemm_prequant(
-            x_qdata, x_scale, qkv_qdata[c0:c1], _slice_scale(qkv_scale, c0, c1),
-            dtype, _slice_bias(b_qkv, c0, c1),
-        )
-        _add_qkv_lora_inplace(q_g_2d, c0, c1)
-        k_g_2d = _int8_gemm_prequant(
-            x_qdata, x_scale, qkv_qdata[inner + c0 : inner + c1],
-            _slice_scale(qkv_scale, inner + c0, inner + c1),
-            dtype, _slice_bias(b_qkv, inner + c0, inner + c1),
-        )
-        _add_qkv_lora_inplace(k_g_2d, inner + c0, inner + c1)
-        q_g, k_g = _apply_qk_norm_rope(
-            attn, q_g_2d.view(1, s, g, head_dim), k_g_2d.view(1, s, g, head_dim),
-            rope_freqs, qw, kw, rot_dim,
-        )
-        _qk_box = [q_g, k_g]
-        del q_g, k_g, q_g_2d, k_g_2d
-
-        def _make_v(_c0=c0, _c1=c1, _g=g):
-            v_2d = _int8_gemm_prequant(
-                x_qdata, x_scale, qkv_qdata[2 * inner + _c0 : 2 * inner + _c1],
-                _slice_scale(qkv_scale, 2 * inner + _c0, 2 * inner + _c1),
-                dtype, _slice_bias(b_qkv, 2 * inner + _c0, 2 * inner + _c1),
-            )
-            _add_qkv_lora_inplace(v_2d, 2 * inner + _c0, 2 * inner + _c1)
-            return v_2d.view(1, s, _g, head_dim)
-
-        out_nhd[:, :, hs:he] = _attend_group(
-            _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
-            attn_temp_scale=attn_temp_scale,
-            dense_attn_backend=dense_attn_backend,
-            sm89_attn_engine=sm89_attn_engine,
-        )
-        del _qk_box
+        o_g = _run_int8_group(hs, he, g, c0, c1, False)
+        if dna_hit and int(o_g.shape[1]) == s:
+            if rs > 0:
+                out_nhd[:, :rs, hs:he] = o_g[:, :rs]
+            out_nhd[:, rs:, hs:he] = o_g[:, re:]
+        else:
+            out_nhd[:, :, hs:he] = o_g
+        del o_g
         hs = he
 
     del x_qdata, x_scale, qkv_mid, qkv_b_cat
@@ -3567,25 +3928,28 @@ def _run_chunked_attention_int8(
                 if b_out is not None
                 else _ck_cuda._empty_cuda_tensor(device, dtype)
             )
-        for t0 in range(0, s, token_chunk):
-            t1 = min(t0 + token_chunk, s)
-            sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-            o_chunk = out[t0:t1]
-            if out_is_int8:
-                _int8_linear_residual_inplace(
-                    o_chunk, w_out._qdata, w_out._params.scale, ws_out_cutlass, bias_out_arg, b_out,
-                    out_convrot, out_gs, x[t0:t1], gate_msa, gate_msa_cast, sub_segs,
-                )
-            else:
-                proj_c = _linear_with_cast_weight(o_chunk, w_out, b_out)
-                _mod_gate(x[t0:t1], gate_msa, proj_c, sub_segs)
-                del proj_c
-            if out_packed is not None:
-                o_mid = F.linear(o_chunk, out_packed[1])
-                _add_gated_lora_mid_residual_inplace(
-                    x[t0:t1], o_mid, out_packed[0], gate_msa, gate_msa_cast, sub_segs, gated_out_cache
-                )
-                del o_mid
+        out_spans = [(out[:rs], x[:rs], rs, mod_text)] if (dna_hit and rs > 0) else []
+        out_spans.append((out[rs:] if dna_hit else out, x_dst, s_tgt, mod_tgt))
+        for o_span, x_span, span_len, span_mod in out_spans:
+            for t0 in range(0, span_len, token_chunk):
+                t1 = min(t0 + token_chunk, span_len)
+                sub_segs = _slice_mod_segments(span_mod, t0, t1)
+                o_chunk = o_span[t0:t1]
+                if out_is_int8:
+                    _int8_linear_residual_inplace(
+                        o_chunk, w_out._qdata, w_out._params.scale, ws_out_cutlass, bias_out_arg, b_out,
+                        out_convrot, out_gs, x_span[t0:t1], gate_msa, gate_msa_cast, sub_segs,
+                    )
+                else:
+                    proj_c = _linear_with_cast_weight(o_chunk, w_out, b_out)
+                    _mod_gate(x_span[t0:t1], gate_msa, proj_c, sub_segs)
+                    del proj_c
+                if out_packed is not None:
+                    o_mid = F.linear(o_chunk, out_packed[1])
+                    _add_gated_lora_mid_residual_inplace(
+                        x_span[t0:t1], o_mid, out_packed[0], gate_msa, gate_msa_cast, sub_segs, gated_out_cache
+                    )
+                    del o_mid
         del out_packed, gated_out_cache
     del out, out_nhd
 
@@ -3611,6 +3975,7 @@ def _run_chunked_attention_dense(
     attn_temp_scale: float = 1.0,
     dense_attn_backend: str = "sage_sm89_fp8",
     sm89_attn_engine: str = "off",
+    dna_step=None,
 ) -> None:
     """Dense BF16/FP16/LoRA path: zero full `[S, 21504]` QKV buffer, 100% algebraically exact in both modes."""
     s = x.shape[0]
@@ -3619,6 +3984,35 @@ def _run_chunked_attention_dense(
     heads = attn.heads
     head_dim = attn.head_dim
     inner = heads * head_dim
+
+    dna_hit = bool(dna_step is not None and dna_step.is_hit and block_idx is not None)
+    dna_cap = bool(dna_step is not None and dna_step.is_capture and block_idx is not None)
+    rs = int(dna_step.ref_start) if (dna_hit or dna_cap) else 0
+    re = int(dna_step.ref_end) if (dna_hit or dna_cap) else 0
+    ref_span = re - rs
+    s_tgt = (s - re) if dna_hit else s
+    s_act = (rs + s_tgt) if dna_hit else s
+    mod_text = _slice_mod_segments(mod_segments, 0, rs) if (dna_hit and rs > 0) else None
+    mod_tgt = _slice_mod_segments(mod_segments, re, s) if dna_hit else mod_segments
+    x_dst = x[re:s] if dna_hit else x
+    dna_q_skip = dna_step.q_skip_range if dna_hit else None
+
+    eff_sm89_eng_blk = str(
+        (sol_ctx.get("sm89_attn_engine") if sol_ctx is not None else None)
+        or sm89_attn_engine
+        or "off"
+    )
+    will_use_sol = bool(
+        sol_ctx is not None
+        and (block_idx is None or block_idx not in sol_ctx["dense_blocks"])
+        and x.is_cuda
+        and dtype in (torch.bfloat16, torch.float16)
+        and head_dim == 128
+        and (
+            _sol_attn_available
+            or (eff_sm89_eng_blk != "off" and dtype == torch.bfloat16 and _seamkit_sm89_sol.is_available())
+        )
+    )
 
     qw = mm.cast_to(attn.q_norm.weight, device=device) if rope_freqs is not None else None
     kw = mm.cast_to(attn.k_norm.weight, device=device) if rope_freqs is not None else None
@@ -3634,23 +4028,97 @@ def _run_chunked_attention_dense(
         def _project_rows(r0: int, r1: int) -> torch.Tensor:
             w_slice = w_qkv[r0:r1]
             b_slice = b_qkv[r0:r1] if b_qkv is not None else None
-            buf = torch.empty((s, r1 - r0), dtype=dtype, device=device)
-            for t0 in range(0, s, token_chunk):
-                t1 = min(t0 + token_chunk, s)
-                sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-                h_c = _rms_adaln_chunk(
-                    x[t0:t1], block.norm1.normalized_shape, nw1, block.norm1.eps,
-                    shift_msa, scale_msa, eff_scale1, shift1_cast, sub_segs,
-                    use_fused_rms=use_fused_rms,
-                )
-                out_c = F.linear(h_c, w_slice, b_slice)
-                if qkv_packed is not None:
-                    mid_c = F.linear(h_c, qkv_packed[1])
-                    torch.addmm(out_c, mid_c, qkv_packed[0][r0:r1].t(), beta=1.0, alpha=1.0, out=out_c)
-                    del mid_c
-                buf[t0:t1] = out_c
-                del h_c, out_c
+            buf = torch.empty((s_act, r1 - r0), dtype=dtype, device=device)
+            proj_spans = (
+                ([(x[:rs], buf[:rs], rs, mod_text)] if rs > 0 else [])
+                + [(x_dst, buf[rs:], s_tgt, mod_tgt)]
+            ) if dna_hit else [(x, buf, s, mod_segments)]
+            for x_sp, buf_sp, sp_len, sp_mod in proj_spans:
+                for t0 in range(0, sp_len, token_chunk):
+                    t1 = min(t0 + token_chunk, sp_len)
+                    sub_segs = _slice_mod_segments(sp_mod, t0, t1)
+                    h_c = _rms_adaln_chunk(
+                        x_sp[t0:t1], block.norm1.normalized_shape, nw1, block.norm1.eps,
+                        shift_msa, scale_msa, eff_scale1, shift1_cast, sub_segs,
+                        use_fused_rms=use_fused_rms,
+                    )
+                    out_c = F.linear(h_c, w_slice, b_slice)
+                    if qkv_packed is not None:
+                        mid_c = F.linear(h_c, qkv_packed[1])
+                        torch.addmm(out_c, mid_c, qkv_packed[0][r0:r1].t(), beta=1.0, alpha=1.0, out=out_c)
+                        del mid_c
+                    buf_sp[t0:t1] = out_c
+                    del h_c, out_c
             return buf
+
+        def _run_dense_group(hs: int, he: int, g: int, c0: int, c1: int) -> torch.Tensor:
+            q_2d = _project_rows(c0, c1)
+            k_2d = _project_rows(inner + c0, inner + c1)
+            if dna_hit:
+                k_full = torch.empty((1, s, g, head_dim), dtype=dtype, device=device)
+                if rs > 0:
+                    k_full[0, :rs] = k_2d[:rs].view(rs, g, head_dim)
+                k_full[0, rs:re] = dna_step.load_raw_k(block_idx, hs, he, device, dtype)
+                k_full[0, re:] = k_2d[rs:].view(s_tgt, g, head_dim)
+                del k_2d
+                if will_use_sol:
+                    q_full = torch.zeros((1, s, g, head_dim), dtype=dtype, device=device)
+                    if rs > 0:
+                        q_full[0, :rs] = q_2d[:rs].view(rs, g, head_dim)
+                    q_full[0, re:] = q_2d[rs:].view(s_tgt, g, head_dim)
+                    del q_2d
+                    q_g, k_g = _apply_qk_norm_rope(attn, q_full, k_full, rope_freqs, qw, kw, rot_dim)
+                else:
+                    q_g, k_g = _apply_qk_norm_rope_dna(
+                        attn, q_2d.view(1, s_act, g, head_dim), k_full, rope_freqs, qw, kw, rot_dim, rs, re
+                    )
+                    del q_2d
+                _qk_box = [q_g, k_g]
+                del q_g, k_g, k_full
+
+                def _make_v_hit(_c0=c0, _c1=c1, _g=g, _hs=hs, _he=he):
+                    v_act_2d = _project_rows(2 * inner + _c0, 2 * inner + _c1)
+                    v_full = torch.empty((1, s, _g, head_dim), dtype=dtype, device=device)
+                    if rs > 0:
+                        v_full[0, :rs] = v_act_2d[:rs].view(rs, _g, head_dim)
+                    v_full[0, rs:re] = dna_step.load_raw_v(block_idx, _hs, _he, device, dtype)
+                    v_full[0, re:] = v_act_2d[rs:].view(s_tgt, _g, head_dim)
+                    del v_act_2d
+                    return v_full
+
+                o_g = _attend_group(
+                    _qk_box, None, _make_v_hit, dtype, sol_ctx, block_idx,
+                    attn_temp_scale=attn_temp_scale,
+                    dense_attn_backend=dense_attn_backend,
+                    sm89_attn_engine=sm89_attn_engine,
+                    q_skip_range=dna_q_skip,
+                )
+                del _qk_box
+                return o_g
+
+            if dna_cap:
+                dna_step.store_raw_k(block_idx, hs, he, k_2d[rs:re].view(ref_span, g, head_dim))
+            q_g, k_g = _apply_qk_norm_rope(
+                attn, q_2d.view(1, s, g, head_dim), k_2d.view(1, s, g, head_dim),
+                rope_freqs, qw, kw, rot_dim,
+            )
+            _qk_box = [q_g, k_g]
+            del q_g, k_g, q_2d, k_2d
+
+            def _make_v(_c0=c0, _c1=c1, _g=g, _hs=hs, _he=he):
+                v_2d = _project_rows(2 * inner + _c0, 2 * inner + _c1)
+                if dna_cap:
+                    dna_step.store_raw_v(block_idx, _hs, _he, v_2d[rs:re].view(ref_span, _g, head_dim))
+                return v_2d.view(1, s, _g, head_dim)
+
+            o_g = _attend_group(
+                _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
+                attn_temp_scale=attn_temp_scale,
+                dense_attn_backend=dense_attn_backend,
+                sm89_attn_engine=sm89_attn_engine,
+            )
+            del _qk_box
+            return o_g
 
         if eff_mode == "streaming":
             with _cast_linear_once(attn.out_proj, device, dtype) as (w_out, b_out):
@@ -3660,85 +4128,82 @@ def _run_chunked_attention_dense(
                     # When `len(group_sizes) > 1`, mutating `x` in-place after `g_idx=0`
                     # corrupts Q/K/V inputs for all subsequent groups `g_idx >= 1`!
                     # Accumulate into `resid_acc` and add to `x` once after all groups finish.
-                    resid_target = torch.zeros_like(x) if len(group_sizes) > 1 else x
+                    need_acc = len(group_sizes) > 1
+                    resid_acc = torch.zeros((s_act, x.shape[1]), dtype=dtype, device=device) if need_acc else None
                     hs = 0
                     for g_idx, g in enumerate(group_sizes):
                         he = hs + g
                         c0, c1 = hs * head_dim, he * head_dim
-                        q_g = _project_rows(c0, c1).view(1, s, g, head_dim)
-                        k_g = _project_rows(inner + c0, inner + c1).view(1, s, g, head_dim)
-                        q_g, k_g = _apply_qk_norm_rope(attn, q_g, k_g, rope_freqs, qw, kw, rot_dim)
-                        _qk_box = [q_g, k_g]
-                        del q_g, k_g
-
-                        def _make_v(_c0=c0, _c1=c1, _g=g):
-                            return _project_rows(2 * inner + _c0, 2 * inner + _c1).view(1, s, _g, head_dim)
-
-                        o_g = _attend_group(
-                            _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
-                            attn_temp_scale=attn_temp_scale,
-                            dense_attn_backend=dense_attn_backend,
-                            sm89_attn_engine=sm89_attn_engine,
-                        )
-                        del _qk_box
-                        o_g_2d = o_g.view(s, g * head_dim)
+                        o_g = _run_dense_group(hs, he, g, c0, c1)
+                        width_g = g * head_dim
                         w_out_g = w_out[:, c0:c1]
                         b_group = b_out if g_idx == 0 else None
-                        for t0 in range(0, s, token_chunk):
-                            t1 = min(t0 + token_chunk, s)
-                            sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-                            o_chunk = o_g_2d[t0:t1]
-                            proj_c = F.linear(o_chunk, w_out_g, b_group)
-                            if out_packed is not None:
-                                mid_o = F.linear(o_chunk, out_packed[1][:, c0:c1])
-                                torch.addmm(proj_c, mid_o, out_packed[0].t(), beta=1.0, alpha=1.0, out=proj_c)
-                                del mid_o
-                            _mod_gate(resid_target[t0:t1], gate_msa, proj_c, sub_segs)
-                            del proj_c
-                        del o_g, o_g_2d, w_out_g
+                        if dna_hit:
+                            l_o = int(o_g.shape[1])
+                            o_txt_2d = o_g[0, :rs].view(rs, width_g) if rs > 0 else None
+                            o_tgt_2d = o_g[0, re:].view(s_tgt, width_g) if l_o == s else o_g[0, rs:].view(s_tgt, width_g)
+                            out_spans = (
+                                ([(o_txt_2d, resid_acc[:rs] if need_acc else x[:rs], rs, mod_text)] if o_txt_2d is not None else [])
+                                + [(o_tgt_2d, resid_acc[rs:] if need_acc else x_dst, s_tgt, mod_tgt)]
+                            )
+                        else:
+                            out_spans = [(o_g.view(s, width_g), resid_acc if need_acc else x, s, mod_segments)]
+                        for o_sp, r_sp, sp_len, sp_mod in out_spans:
+                            for t0 in range(0, sp_len, token_chunk):
+                                t1 = min(t0 + token_chunk, sp_len)
+                                sub_segs = _slice_mod_segments(sp_mod, t0, t1)
+                                o_chunk = o_sp[t0:t1]
+                                proj_c = F.linear(o_chunk, w_out_g, b_group)
+                                if out_packed is not None:
+                                    mid_o = F.linear(o_chunk, out_packed[1][:, c0:c1])
+                                    torch.addmm(proj_c, mid_o, out_packed[0].t(), beta=1.0, alpha=1.0, out=proj_c)
+                                    del mid_o
+                                _mod_gate(r_sp[t0:t1], gate_msa, proj_c, sub_segs)
+                                del proj_c
+                        del o_g, w_out_g
                         hs = he
-                    if resid_target is not x:
-                        x.add_(resid_target)
-                        del resid_target
+                    if resid_acc is not None:
+                        if dna_hit:
+                            if rs > 0:
+                                x[:rs].add_(resid_acc[:rs])
+                            x_dst.add_(resid_acc[rs:])
+                        else:
+                            x.add_(resid_acc)
+                        del resid_acc
                     del qkv_packed, out_packed
                     return
 
-        out = torch.empty((s, inner), dtype=dtype, device=device)
-        out_nhd = out.view(1, s, heads, head_dim)
+        out = torch.empty((s_act, inner), dtype=dtype, device=device)
+        out_nhd = out.view(1, s_act, heads, head_dim)
         hs = 0
         for g in group_sizes:
             he = hs + g
             c0, c1 = hs * head_dim, he * head_dim
-            q_g = _project_rows(c0, c1).view(1, s, g, head_dim)
-            k_g = _project_rows(inner + c0, inner + c1).view(1, s, g, head_dim)
-            q_g, k_g = _apply_qk_norm_rope(attn, q_g, k_g, rope_freqs, qw, kw, rot_dim)
-            _qk_box = [q_g, k_g]
-            del q_g, k_g
-
-            def _make_v(_c0=c0, _c1=c1, _g=g):
-                return _project_rows(2 * inner + _c0, 2 * inner + _c1).view(1, s, _g, head_dim)
-
-            out_nhd[:, :, hs:he] = _attend_group(
-                _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
-                attn_temp_scale=attn_temp_scale,
-                dense_attn_backend=dense_attn_backend,
-                sm89_attn_engine=sm89_attn_engine,
-            )
-            del _qk_box
+            o_g = _run_dense_group(hs, he, g, c0, c1)
+            if dna_hit and int(o_g.shape[1]) == s:
+                if rs > 0:
+                    out_nhd[:, :rs, hs:he] = o_g[:, :rs]
+                out_nhd[:, rs:, hs:he] = o_g[:, re:]
+            else:
+                out_nhd[:, :, hs:he] = o_g
+            del o_g
             hs = he
     del qkv_packed
 
     with _cast_linear_once(attn.out_proj, device, dtype) as (w_out, b_out):
         out_packed = _prepare_lora_packed(out_loras, device, dtype)
-        for t0 in range(0, s, token_chunk):
-            t1 = min(t0 + token_chunk, s)
-            sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-            o_chunk = out[t0:t1]
-            proj_c = _linear_with_cast_weight(o_chunk, w_out, b_out)
-            if out_packed is not None:
-                _add_lora_inplace(proj_c, o_chunk, out_packed)
-            _mod_gate(x[t0:t1], gate_msa, proj_c, sub_segs)
-            del proj_c
+        out_spans = [(out[:rs], x[:rs], rs, mod_text)] if (dna_hit and rs > 0) else []
+        out_spans.append((out[rs:] if dna_hit else out, x_dst, s_tgt, mod_tgt))
+        for o_sp, x_sp, sp_len, sp_mod in out_spans:
+            for t0 in range(0, sp_len, token_chunk):
+                t1 = min(t0 + token_chunk, sp_len)
+                sub_segs = _slice_mod_segments(sp_mod, t0, t1)
+                o_chunk = o_sp[t0:t1]
+                proj_c = _linear_with_cast_weight(o_chunk, w_out, b_out)
+                if out_packed is not None:
+                    _add_lora_inplace(proj_c, o_chunk, out_packed)
+                _mod_gate(x_sp[t0:t1], gate_msa, proj_c, sub_segs)
+                del proj_c
         del out_packed
     del out, out_nhd
 
@@ -3764,6 +4229,7 @@ def _run_chunked_attention_w4a8(
     attn_temp_scale: float = 1.0,
     dense_attn_backend: str = "sage_sm89_fp8",
     sm89_attn_engine: str = "off",
+    dna_step=None,
 ) -> None:
     """Track B: Chunked `AsymW4A8Int8Layout` (W4A8/W6A8) Attention + Sol-Attn + A1/A2/A3 + streaming out_proj."""
     s = x.shape[0]
@@ -3772,6 +4238,35 @@ def _run_chunked_attention_w4a8(
     heads = attn.heads
     head_dim = attn.head_dim
     inner = heads * head_dim
+
+    dna_hit = bool(dna_step is not None and dna_step.is_hit and block_idx is not None)
+    dna_cap = bool(dna_step is not None and dna_step.is_capture and block_idx is not None)
+    rs = int(dna_step.ref_start) if (dna_hit or dna_cap) else 0
+    re = int(dna_step.ref_end) if (dna_hit or dna_cap) else 0
+    ref_span = re - rs
+    s_tgt = (s - re) if dna_hit else s
+    s_act = (rs + s_tgt) if dna_hit else s
+    mod_text = _slice_mod_segments(mod_segments, 0, rs) if (dna_hit and rs > 0) else None
+    mod_tgt = _slice_mod_segments(mod_segments, re, s) if dna_hit else mod_segments
+    x_dst = x[re:s] if dna_hit else x
+    dna_q_skip = dna_step.q_skip_range if dna_hit else None
+
+    eff_sm89_eng_blk = str(
+        (sol_ctx.get("sm89_attn_engine") if sol_ctx is not None else None)
+        or sm89_attn_engine
+        or "off"
+    )
+    will_use_sol = bool(
+        sol_ctx is not None
+        and (block_idx is None or block_idx not in sol_ctx["dense_blocks"])
+        and x.is_cuda
+        and dtype in (torch.bfloat16, torch.float16)
+        and head_dim == 128
+        and (
+            _sol_attn_available
+            or (eff_sm89_eng_blk != "off" and dtype == torch.bfloat16 and _seamkit_sm89_sol.is_available())
+        )
+    )
 
     qw = mm.cast_to(attn.q_norm.weight, device=device) if rope_freqs is not None else None
     kw = mm.cast_to(attn.k_norm.weight, device=device) if rope_freqs is not None else None
@@ -3837,7 +4332,7 @@ def _run_chunked_attention_w4a8(
             )
             return torch.cat((h_pre, h_vid), dim=0)
 
-        def _make_w4a8_chunk_fn(c0: int, c1: int, g: int):
+        def _make_w4a8_chunk_fn(hs: int, he: int, c0: int, c1: int, g: int):
             width = int(g) * int(head_dim)
             w_q = _seamkit_quant.slice_w4a8_rows(w_qkv, c0, c1)
             w_k = _seamkit_quant.slice_w4a8_rows(w_qkv, inner + c0, inner + c1)
@@ -3846,43 +4341,146 @@ def _run_chunked_attention_w4a8(
             b_k = b_qkv[inner + c0 : inner + c1] if b_qkv is not None else None
             b_v = b_qkv[2 * inner + c0 : 2 * inner + c1] if b_qkv is not None else None
 
-            def _chunk(rows, t0: int, t1: int) -> torch.Tensor:
-                h_c = _rms_adaln_rows(rows, int(t0), int(t1))
+            def _proj_span(sub_rows, a0: int, a1: int) -> torch.Tensor:
+                h_c = _rms_adaln_rows(sub_rows, a0, a1)
                 mid_c = F.linear(h_c, qkv_packed[1]) if qkv_packed is not None else None
-                fused = torch.empty((int(h_c.shape[0]), 3 * width), dtype=dtype, device=device)
-                fused[:, :width] = F.linear(h_c, w_q, b_q)
-                fused[:, width : 2 * width] = F.linear(h_c, w_k, b_k)
-                fused[:, 2 * width :] = F.linear(h_c, w_v, b_v)
+                out_c = torch.empty((int(h_c.shape[0]), 3 * width), dtype=dtype, device=device)
+                out_c[:, :width] = F.linear(h_c, w_q, b_q)
+                out_c[:, width : 2 * width] = F.linear(h_c, w_k, b_k)
+                out_c[:, 2 * width :] = F.linear(h_c, w_v, b_v)
                 if mid_c is not None:
-                    torch.addmm(fused[:, :width], mid_c, qkv_packed[0][c0:c1].t(), beta=1.0, alpha=1.0, out=fused[:, :width])
-                    torch.addmm(fused[:, width : 2 * width], mid_c, qkv_packed[0][inner + c0 : inner + c1].t(), beta=1.0, alpha=1.0, out=fused[:, width : 2 * width])
-                    torch.addmm(fused[:, 2 * width :], mid_c, qkv_packed[0][2 * inner + c0 : 2 * inner + c1].t(), beta=1.0, alpha=1.0, out=fused[:, 2 * width :])
+                    torch.addmm(out_c[:, :width], mid_c, qkv_packed[0][c0:c1].t(), beta=1.0, alpha=1.0, out=out_c[:, :width])
+                    torch.addmm(out_c[:, width : 2 * width], mid_c, qkv_packed[0][inner + c0 : inner + c1].t(), beta=1.0, alpha=1.0, out=out_c[:, width : 2 * width])
+                    torch.addmm(out_c[:, 2 * width :], mid_c, qkv_packed[0][2 * inner + c0 : 2 * inner + c1].t(), beta=1.0, alpha=1.0, out=out_c[:, 2 * width :])
                     del mid_c
                 del h_c
+                return out_c
+
+            def _chunk(rows, t0: int, t1: int) -> torch.Tensor:
+                it0, it1 = int(t0), int(t1)
+                if not dna_hit or it0 >= re or it1 <= rs:
+                    return _proj_span(rows, it0, it1)
+                m = it1 - it0
+                fused = torch.empty((m, 3 * width), dtype=dtype, device=device)
+                if it0 < rs:
+                    n_txt = min(it1, rs) - it0
+                    fused[:n_txt] = _proj_span(None if rows is None else rows[:n_txt], it0, it0 + n_txt)
+                ov0 = max(it0, rs)
+                ov1 = min(it1, re)
+                if ov1 > ov0:
+                    s0, s1 = ov0 - it0, ov1 - it0
+                    fused[s0:s1, :width].zero_()
+                    k_ref, v_ref = dna_step.load_raw_kv(block_idx, hs, he, device, dtype, t0=ov0, t1=ov1)
+                    fused[s0:s1, width : 2 * width] = k_ref.reshape(ov1 - ov0, width)
+                    fused[s0:s1, 2 * width :] = v_ref.reshape(ov1 - ov0, width)
+                if it1 > re:
+                    tg0 = max(it0, re)
+                    s0 = tg0 - it0
+                    fused[s0:] = _proj_span(None if rows is None else rows[s0:], tg0, it1)
                 return fused
 
-            return _chunk
+            return _make_dna_capture_a2_chunk_fn(_chunk, dna_step, block_idx, hs, he, g, head_dim) if dna_cap else _chunk
 
         def _project_rows(r0: int, r1: int) -> torch.Tensor:
             w_slice = _seamkit_quant.slice_w4a8_rows(w_qkv, r0, r1)
             b_slice = b_qkv[r0:r1] if b_qkv is not None else None
-            buf = torch.empty((s, r1 - r0), dtype=dtype, device=device)
-            for t0 in range(0, s, token_chunk):
-                t1 = min(t0 + token_chunk, s)
-                sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-                h_c = _rms_adaln_chunk(
-                    x[t0:t1], block.norm1.normalized_shape, nw1, block.norm1.eps,
-                    shift_msa, scale_msa, eff_scale1, shift1_cast, sub_segs,
-                    use_fused_rms=use_fused_rms,
-                )
-                out_c = F.linear(h_c, w_slice, b_slice)
-                if qkv_packed is not None:
-                    mid_c = F.linear(h_c, qkv_packed[1])
-                    torch.addmm(out_c, mid_c, qkv_packed[0][r0:r1].t(), beta=1.0, alpha=1.0, out=out_c)
-                    del mid_c
-                buf[t0:t1] = out_c
-                del h_c, out_c
+            buf = torch.empty((s_act, r1 - r0), dtype=dtype, device=device)
+            proj_spans = (
+                ([(x[:rs], buf[:rs], rs, mod_text)] if rs > 0 else [])
+                + [(x_dst, buf[rs:], s_tgt, mod_tgt)]
+            ) if dna_hit else [(x, buf, s, mod_segments)]
+            for x_sp, buf_sp, sp_len, sp_mod in proj_spans:
+                for t0 in range(0, sp_len, token_chunk):
+                    t1 = min(t0 + token_chunk, sp_len)
+                    sub_segs = _slice_mod_segments(sp_mod, t0, t1)
+                    h_c = _rms_adaln_chunk(
+                        x_sp[t0:t1], block.norm1.normalized_shape, nw1, block.norm1.eps,
+                        shift_msa, scale_msa, eff_scale1, shift1_cast, sub_segs,
+                        use_fused_rms=use_fused_rms,
+                    )
+                    out_c = F.linear(h_c, w_slice, b_slice)
+                    if qkv_packed is not None:
+                        mid_c = F.linear(h_c, qkv_packed[1])
+                        torch.addmm(out_c, mid_c, qkv_packed[0][r0:r1].t(), beta=1.0, alpha=1.0, out=out_c)
+                        del mid_c
+                    buf_sp[t0:t1] = out_c
+                    del h_c, out_c
             return buf
+
+        def _run_w4a8_group(hs: int, he: int, g: int, c0: int, c1: int) -> torch.Tensor:
+            if a2_on:
+                return _attend_group_streaming(
+                    sol_ctx, block_idx, attn_temp_scale, rope_freqs, attn.q_norm.eps,
+                    (qw, kw), _make_w4a8_chunk_fn(hs, he, c0, c1, g), s, g, c0, dtype, head_start=hs,
+                    q_skip_range=dna_q_skip,
+                )
+            q_2d = _project_rows(c0, c1)
+            k_2d = _project_rows(inner + c0, inner + c1)
+            if dna_hit:
+                k_full = torch.empty((1, s, g, head_dim), dtype=dtype, device=device)
+                if rs > 0:
+                    k_full[0, :rs] = k_2d[:rs].view(rs, g, head_dim)
+                k_full[0, rs:re] = dna_step.load_raw_k(block_idx, hs, he, device, dtype)
+                k_full[0, re:] = k_2d[rs:].view(s_tgt, g, head_dim)
+                del k_2d
+                if will_use_sol:
+                    q_full = torch.zeros((1, s, g, head_dim), dtype=dtype, device=device)
+                    if rs > 0:
+                        q_full[0, :rs] = q_2d[:rs].view(rs, g, head_dim)
+                    q_full[0, re:] = q_2d[rs:].view(s_tgt, g, head_dim)
+                    del q_2d
+                    q_g, k_g = _apply_qk_norm_rope(attn, q_full, k_full, rope_freqs, qw, kw, rot_dim)
+                else:
+                    q_g, k_g = _apply_qk_norm_rope_dna(
+                        attn, q_2d.view(1, s_act, g, head_dim), k_full, rope_freqs, qw, kw, rot_dim, rs, re
+                    )
+                    del q_2d
+                _qk_box = [q_g, k_g]
+                del q_g, k_g, k_full
+
+                def _make_v_hit(_c0=c0, _c1=c1, _g=g, _hs=hs, _he=he):
+                    v_act_2d = _project_rows(2 * inner + _c0, 2 * inner + _c1)
+                    v_full = torch.empty((1, s, _g, head_dim), dtype=dtype, device=device)
+                    if rs > 0:
+                        v_full[0, :rs] = v_act_2d[:rs].view(rs, _g, head_dim)
+                    v_full[0, rs:re] = dna_step.load_raw_v(block_idx, _hs, _he, device, dtype)
+                    v_full[0, re:] = v_act_2d[rs:].view(s_tgt, _g, head_dim)
+                    del v_act_2d
+                    return v_full
+
+                o_g = _attend_group(
+                    _qk_box, None, _make_v_hit, dtype, sol_ctx, block_idx,
+                    attn_temp_scale=attn_temp_scale,
+                    dense_attn_backend=dense_attn_backend,
+                    sm89_attn_engine=sm89_attn_engine,
+                    q_skip_range=dna_q_skip,
+                )
+                del _qk_box
+                return o_g
+
+            if dna_cap:
+                dna_step.store_raw_k(block_idx, hs, he, k_2d[rs:re].view(ref_span, g, head_dim))
+            q_g, k_g = _apply_qk_norm_rope(
+                attn, q_2d.view(1, s, g, head_dim), k_2d.view(1, s, g, head_dim),
+                rope_freqs, qw, kw, rot_dim,
+            )
+            _qk_box = [q_g, k_g]
+            del q_g, k_g, q_2d, k_2d
+
+            def _make_v(_c0=c0, _c1=c1, _g=g, _hs=hs, _he=he):
+                v_2d = _project_rows(2 * inner + _c0, 2 * inner + _c1)
+                if dna_cap:
+                    dna_step.store_raw_v(block_idx, _hs, _he, v_2d[rs:re].view(ref_span, _g, head_dim))
+                return v_2d.view(1, s, _g, head_dim)
+
+            o_g = _attend_group(
+                _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
+                attn_temp_scale=attn_temp_scale,
+                dense_attn_backend=dense_attn_backend,
+                sm89_attn_engine=sm89_attn_engine,
+            )
+            del _qk_box
+            return o_g
 
         if eff_mode == "streaming":
             with _cast_linear_once(attn.out_proj, device, dtype) as (w_out, b_out):
@@ -3901,97 +4499,82 @@ def _run_chunked_attention_w4a8(
                     out_packed = _prepare_lora_packed(out_loras, device, dtype)
                     # CRITICAL: `_rms_adaln_rows` / `_project_rows` reads `x` on every head group `g_idx`.
                     # Avoid mutating `x` in-place before subsequent head groups finish reading it.
-                    resid_target = torch.zeros_like(x) if len(group_sizes) > 1 else x
+                    need_acc = len(group_sizes) > 1
+                    resid_acc = torch.zeros((s_act, x.shape[1]), dtype=dtype, device=device) if need_acc else None
                     hs = 0
                     for g_idx, g in enumerate(group_sizes):
                         he = hs + g
                         c0, c1 = hs * head_dim, he * head_dim
-                        if a2_on:
-                            o_g = _attend_group_streaming(
-                                sol_ctx, block_idx, attn_temp_scale, rope_freqs, attn.q_norm.eps,
-                                (qw, kw), _make_w4a8_chunk_fn(c0, c1, g), s, g, c0, dtype, head_start=hs,
-                            )
-                        else:
-                            q_g = _project_rows(c0, c1).view(1, s, g, head_dim)
-                            k_g = _project_rows(inner + c0, inner + c1).view(1, s, g, head_dim)
-                            q_g, k_g = _apply_qk_norm_rope(attn, q_g, k_g, rope_freqs, qw, kw, rot_dim)
-                            _qk_box = [q_g, k_g]
-                            del q_g, k_g
-
-                            def _make_v(_c0=c0, _c1=c1, _g=g):
-                                return _project_rows(2 * inner + _c0, 2 * inner + _c1).view(1, s, _g, head_dim)
-
-                            o_g = _attend_group(
-                                _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
-                                attn_temp_scale=attn_temp_scale,
-                                dense_attn_backend=dense_attn_backend,
-                                sm89_attn_engine=sm89_attn_engine,
-                            )
-                            del _qk_box
-                        o_g_2d = o_g.view(s, g * head_dim)
+                        o_g = _run_w4a8_group(hs, he, g, c0, c1)
+                        width_g = g * head_dim
                         w_out_g = _seamkit_quant.slice_w4a8_cols(w_out, c0, c1) if w_out_is_w4a8 else w_out[:, c0:c1]
                         b_group = b_out if g_idx == 0 else None
-                        for t0 in range(0, s, token_chunk):
-                            t1 = min(t0 + token_chunk, s)
-                            sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-                            o_chunk = o_g_2d[t0:t1]
-                            proj_c = F.linear(o_chunk, w_out_g, b_group)
-                            if out_packed is not None:
-                                mid_o = F.linear(o_chunk, out_packed[1][:, c0:c1])
-                                torch.addmm(proj_c, mid_o, out_packed[0].t(), beta=1.0, alpha=1.0, out=proj_c)
-                                del mid_o
-                            _mod_gate(resid_target[t0:t1], gate_msa, proj_c, sub_segs)
-                            del proj_c
-                        del o_g, o_g_2d, w_out_g
+                        if dna_hit:
+                            l_o = int(o_g.shape[1])
+                            o_txt_2d = o_g[0, :rs].view(rs, width_g) if rs > 0 else None
+                            o_tgt_2d = o_g[0, re:].view(s_tgt, width_g) if l_o == s else o_g[0, rs:].view(s_tgt, width_g)
+                            out_spans = (
+                                ([(o_txt_2d, resid_acc[:rs] if need_acc else x[:rs], rs, mod_text)] if o_txt_2d is not None else [])
+                                + [(o_tgt_2d, resid_acc[rs:] if need_acc else x_dst, s_tgt, mod_tgt)]
+                            )
+                        else:
+                            out_spans = [(o_g.view(s, width_g), resid_acc if need_acc else x, s, mod_segments)]
+                        for o_sp, r_sp, sp_len, sp_mod in out_spans:
+                            for t0 in range(0, sp_len, token_chunk):
+                                t1 = min(t0 + token_chunk, sp_len)
+                                sub_segs = _slice_mod_segments(sp_mod, t0, t1)
+                                o_chunk = o_sp[t0:t1]
+                                proj_c = F.linear(o_chunk, w_out_g, b_group)
+                                if out_packed is not None:
+                                    mid_o = F.linear(o_chunk, out_packed[1][:, c0:c1])
+                                    torch.addmm(proj_c, mid_o, out_packed[0].t(), beta=1.0, alpha=1.0, out=proj_c)
+                                    del mid_o
+                                _mod_gate(r_sp[t0:t1], gate_msa, proj_c, sub_segs)
+                                del proj_c
+                        del o_g, w_out_g
                         hs = he
-                    if resid_target is not x:
-                        x.add_(resid_target)
-                        del resid_target
+                    if resid_acc is not None:
+                        if dna_hit:
+                            if rs > 0:
+                                x[:rs].add_(resid_acc[:rs])
+                            x_dst.add_(resid_acc[rs:])
+                        else:
+                            x.add_(resid_acc)
+                        del resid_acc
                     del qkv_packed, out_packed
                     return
 
-        out = torch.empty((s, inner), dtype=dtype, device=device)
-        out_nhd = out.view(1, s, heads, head_dim)
+        out = torch.empty((s_act, inner), dtype=dtype, device=device)
+        out_nhd = out.view(1, s_act, heads, head_dim)
         hs = 0
         for g in group_sizes:
             he = hs + g
             c0, c1 = hs * head_dim, he * head_dim
-            if a2_on:
-                out_nhd[:, :, hs:he] = _attend_group_streaming(
-                    sol_ctx, block_idx, attn_temp_scale, rope_freqs, attn.q_norm.eps,
-                    (qw, kw), _make_w4a8_chunk_fn(c0, c1, g), s, g, c0, dtype, head_start=hs,
-                )
+            o_g = _run_w4a8_group(hs, he, g, c0, c1)
+            if dna_hit and int(o_g.shape[1]) == s:
+                if rs > 0:
+                    out_nhd[:, :rs, hs:he] = o_g[:, :rs]
+                out_nhd[:, rs:, hs:he] = o_g[:, re:]
             else:
-                q_g = _project_rows(c0, c1).view(1, s, g, head_dim)
-                k_g = _project_rows(inner + c0, inner + c1).view(1, s, g, head_dim)
-                q_g, k_g = _apply_qk_norm_rope(attn, q_g, k_g, rope_freqs, qw, kw, rot_dim)
-                _qk_box = [q_g, k_g]
-                del q_g, k_g
-
-                def _make_v(_c0=c0, _c1=c1, _g=g):
-                    return _project_rows(2 * inner + _c0, 2 * inner + _c1).view(1, s, _g, head_dim)
-
-                out_nhd[:, :, hs:he] = _attend_group(
-                    _qk_box, None, _make_v, dtype, sol_ctx, block_idx,
-                    attn_temp_scale=attn_temp_scale,
-                    dense_attn_backend=dense_attn_backend,
-                    sm89_attn_engine=sm89_attn_engine,
-                )
-                del _qk_box
+                out_nhd[:, :, hs:he] = o_g
+            del o_g
             hs = he
     del qkv_packed
 
     with _cast_linear_once(attn.out_proj, device, dtype) as (w_out, b_out):
         out_packed = _prepare_lora_packed(out_loras, device, dtype)
-        for t0 in range(0, s, token_chunk):
-            t1 = min(t0 + token_chunk, s)
-            sub_segs = _slice_mod_segments(mod_segments, t0, t1)
-            o_chunk = out[t0:t1]
-            proj_c = _linear_with_cast_weight(o_chunk, w_out, b_out)
-            if out_packed is not None:
-                _add_lora_inplace(proj_c, o_chunk, out_packed)
-            _mod_gate(x[t0:t1], gate_msa, proj_c, sub_segs)
-            del proj_c
+        out_spans = [(out[:rs], x[:rs], rs, mod_text)] if (dna_hit and rs > 0) else []
+        out_spans.append((out[rs:] if dna_hit else out, x_dst, s_tgt, mod_tgt))
+        for o_sp, x_sp, sp_len, sp_mod in out_spans:
+            for t0 in range(0, sp_len, token_chunk):
+                t1 = min(t0 + token_chunk, sp_len)
+                sub_segs = _slice_mod_segments(sp_mod, t0, t1)
+                o_chunk = o_sp[t0:t1]
+                proj_c = _linear_with_cast_weight(o_chunk, w_out, b_out)
+                if out_packed is not None:
+                    _add_lora_inplace(proj_c, o_chunk, out_packed)
+                _mod_gate(x_sp[t0:t1], gate_msa, proj_c, sub_segs)
+                del proj_c
         del out_packed
     del out, out_nhd
 
@@ -4531,6 +5114,7 @@ def _make_chunked_block_forward(
         if wddm is not None and preflight.bumped:
             req_groups = preflight.head_chunks
         sol_ctx = transformer_options.get("_chunked_sage_sol_ctx") if isinstance(transformer_options, dict) else None
+        dna_step = transformer_options.get("_chunked_sage_dna_step") if isinstance(transformer_options, dict) else None
         attn_temp_scale = float(transformer_options.get("_chunked_sage_attn_temp", 1.0)) if isinstance(transformer_options, dict) else 1.0
         dense_attn_backend = str(transformer_options.get("_chunked_sage_dense_attn_backend", "sage_sm89_fp8")) if isinstance(transformer_options, dict) else "sage_sm89_fp8"
         sm89_attn_engine = str(transformer_options.get("_chunked_sage_sm89_attn_engine", "off")) if isinstance(transformer_options, dict) else "off"
@@ -4621,6 +5205,7 @@ def _make_chunked_block_forward(
                         enable_quant_fast_path=enable_quant_fast_path,
                         dense_attn_backend=dense_attn_backend,
                         sm89_attn_engine=sm89_attn_engine,
+                        dna_step=dna_step,
                     )
                     handled = True
                 elif enable_quant_fast_path and _seamkit_quant.is_w4a8_grouped(w_qkv) and x.is_cuda:
@@ -4632,6 +5217,7 @@ def _make_chunked_block_forward(
                         attn_temp_scale=attn_temp_scale,
                         dense_attn_backend=dense_attn_backend,
                         sm89_attn_engine=sm89_attn_engine,
+                        dna_step=dna_step,
                     )
                     handled = True
                 elif not isinstance(w_qkv, qops.QuantizedTensor):
@@ -4643,6 +5229,7 @@ def _make_chunked_block_forward(
                         attn_temp_scale=attn_temp_scale,
                         dense_attn_backend=dense_attn_backend,
                         sm89_attn_engine=sm89_attn_engine,
+                        dna_step=dna_step,
                     )
                     handled = True
                 else:
@@ -4657,13 +5244,37 @@ def _make_chunked_block_forward(
             x = _mod_gate(x, gate_msa, attn_out, mod_segments)
             del attn_out
 
-        _run_chunked_mlp_inplace(
-            self, x, shift_mlp, scale_mlp, gate_mlp, mod_segments, eff_token_chunk,
-            transformer_options=transformer_options,
-            use_fused_rms=(eff_mode == "streaming"),
-            enable_fc2_fusion=enable_ext_accel,
-            enable_quant_fast_path=enable_quant_fast_path,
-        )
+        if handled and dna_step is not None and dna_step.is_capture and block_idx is not None:
+            dna_step.mark_block_done(block_idx)
+
+        if handled and dna_step is not None and dna_step.is_hit and block_idx is not None:
+            if dna_step.ref_start > 0:
+                _run_chunked_mlp_inplace(
+                    self, x[:dna_step.ref_start], shift_mlp, scale_mlp, gate_mlp,
+                    _slice_mod_segments(mod_segments, 0, dna_step.ref_start),
+                    eff_token_chunk,
+                    transformer_options=transformer_options,
+                    use_fused_rms=(eff_mode == "streaming"),
+                    enable_fc2_fusion=enable_ext_accel,
+                    enable_quant_fast_path=enable_quant_fast_path,
+                )
+            _run_chunked_mlp_inplace(
+                self, x[dna_step.ref_end:], shift_mlp, scale_mlp, gate_mlp,
+                _slice_mod_segments(mod_segments, dna_step.ref_end, s),
+                eff_token_chunk,
+                transformer_options=transformer_options,
+                use_fused_rms=(eff_mode == "streaming"),
+                enable_fc2_fusion=enable_ext_accel,
+                enable_quant_fast_path=enable_quant_fast_path,
+            )
+        else:
+            _run_chunked_mlp_inplace(
+                self, x, shift_mlp, scale_mlp, gate_mlp, mod_segments, eff_token_chunk,
+                transformer_options=transformer_options,
+                use_fused_rms=(eff_mode == "streaming"),
+                enable_fc2_fusion=enable_ext_accel,
+                enable_quant_fast_path=enable_quant_fast_path,
+            )
         return x
 
     minimax_chunked_sageattn_block_forward._is_chunked_sage_block = True
@@ -5008,6 +5619,8 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                     tooltip=(
                         "Track A 每步差异化调度（按当前 sigma 自动切换稀疏/稠密与层调度，默认 off 关闭）：\n"
                         "• off：关闭，所有步使用统一节点参数；\n"
+                        "• singlepass_6_pika_safe（Pika H3 Flex 6 步蒸馏 LoRA 专属，配合 lcm + ManualSigmas 6 步）："
+                        "Step 0 全稠密定锚、Step 1/4/5 边界稠密(0-3,46-49)+高召回稀疏、Step 2–3 中段 uniform(tau=1.15,aug=64)；\n"
                         "• singlepass_12_const_safe（Top-1 零 TeaCache 首推，配合 CONST-2M + beta 11–12 步）："
                         "Step 0 全稠密、Step 1/末步边界稠密(0-3,46-49)+超紧高召回、Steps 2–4 全 50 层 uniform(aug=64) + 完整前缀 sink_q；\n"
                         "• singlepass_15_kernel_safe（15 步稳健金标准）：Step 0/1/14 全稠密，Steps 2–4 uniform + 完整前缀 sink_q；\n"
@@ -5049,10 +5662,14 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                     optional=True,
                     advanced=True,
                     tooltip=(
-                        "单采多步跨步残差缓存（Morton 安全 + 0 显存占用 CPU 缓冲，专为 12-20 步单采 1080p 提速）：\n"
+                        "跨步缓存加速（Morton 安全 + 0 显存占用 CPU 缓冲，零新增槽位）：\n"
                         "• off：关闭（默认，旧工作流 100% 逐比特一致）；\n"
+                        "• dna_ref_auto（Ref2VA / 多图 / <Video 1> V2V 首推，arXiv:2612.06310）：当参考源 token 占比 ≥12% 时自动启用 DnA Source-KV 缓存，"
+                        "保持文本 token 全活、仅缓存固定时间步的参考源 (K,V) 并跳过参考行 QKV/MLP/Sol Q-blocks（0 显存、内存不足自动 mmap 落盘）；\n"
+                        "• dna_ref：强制启用 DnA Source-KV 缓存（只要存在 ≥256 个参考源 token 即生效，适合单参考图也想提速）；\n"
                         "• fbcache：First-Block Cache，块 0 残差变化低于阈值时跳过 blocks 1..49 复用上步深层残差；\n"
-                        "• spectrum（单采推荐）：FBCache + 2 阶 Chebyshev 谱外推预测曲率，15 步单采实测可跳过 4-6 步（~1.5× 提速）。"
+                        "• spectrum（长步数单采可选）：FBCache + 2 阶 Chebyshev 谱外推预测曲率；\n"
+                        "• teacache：累计漂移门限 + 2 阶 Chebyshev 外推跳步。"
                     ),
                 ),
                 io.Float.Input(
@@ -5562,6 +6179,14 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
         else:
             eff_sc_threshold = float(step_cache_threshold)
         is_teacache = eff_step_cache_mode == "teacache"
+        is_dna_cache = eff_step_cache_mode in _seamkit_dna.DNA_CACHE_MODES
+        dna_cache_obj = (
+            _seamkit_dna.DnaRefKVCache(
+                _seamkit_dna.DnaRefCacheConfig(mode=eff_step_cache_mode)
+            )
+            if is_dna_cache
+            else None
+        )
         step_cache_obj = (
             _seamkit_cache.H3StepCache(
                 _seamkit_cache.StepCacheConfig(
@@ -5572,7 +6197,7 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
                     end_percent=0.80 if is_teacache else 0.88,
                 )
             )
-            if eff_step_cache_mode != "off"
+            if (eff_step_cache_mode != "off" and not is_dna_cache)
             else None
         )
         eff_prog_mode = (
@@ -5602,6 +6227,7 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             head_chunks=head_chunks,
             out_proj_mode=str(out_proj_mode),
             step_cache=step_cache_obj,
+            dna_cache=dna_cache_obj,
             dense_attn_backend=eff_dense_backend,
             sm89_attn_engine=eff_sm89_engine,
         )
@@ -5620,6 +6246,8 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
             def _seamkit_outer_sample_wrapper(executor, *w_args, **w_kwargs):
                 if step_cache_obj is not None:
                     step_cache_obj.clear()
+                if dna_cache_obj is not None:
+                    dna_cache_obj.clear()
                 if prog_ctrl is not None:
                     prog_ctrl.clear()
                 _seamkit_wddm.release_idle_models_before_sampling(
@@ -5740,7 +6368,10 @@ class MiniMaxH3ChunkedSageAttentionPatch(io.ComfyNode):
         if eff_step_profile != "off":
             _accel_str += f" +step={eff_step_profile}"
         if eff_step_cache_mode != "off":
-            _accel_str += f" +cache={eff_step_cache_mode}(th={eff_sc_threshold:.2f},max={int(step_cache_max_hits)})"
+            if is_dna_cache:
+                _accel_str += f" +cache={eff_step_cache_mode}(INT8-0VRAM)"
+            else:
+                _accel_str += f" +cache={eff_step_cache_mode}(th={eff_sc_threshold:.2f},max={int(step_cache_max_hits)})"
         if eff_prog_mode != "off":
             _accel_str += f" +prog_res={eff_prog_mode}(sw={float(progressive_switch_sigma):.2f})"
         if enable_quant_fast_path and any(

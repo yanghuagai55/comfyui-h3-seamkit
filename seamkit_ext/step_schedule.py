@@ -42,6 +42,7 @@ STEP_PROFILES: tuple[str, ...] = (
     "singlepass_15_kernel_fast",
     "singlepass_15_kernel_safe",
     "singlepass_12_const_safe",
+    "singlepass_6_pika_safe",
     "custom",
 )
 
@@ -49,7 +50,12 @@ STEP_PROFILES: tuple[str, ...] = (
 #: range and therefore govern sparsity directly without being prematurely clipped by legacy
 #: `sol_max_sigma` / `sol_min_sigma` bounds.
 SELF_GOVERNING_PROFILES: frozenset[str] = frozenset(
-    ("singlepass_15_kernel_fast", "singlepass_15_kernel_safe", "singlepass_12_const_safe")
+    (
+        "singlepass_15_kernel_fast",
+        "singlepass_15_kernel_safe",
+        "singlepass_12_const_safe",
+        "singlepass_6_pika_safe",
+    )
 )
 
 _VALID_SCHEDULES = frozenset(("uniform", "u_shape_balanced", "u_shape_fast"))
@@ -332,6 +338,60 @@ _PRESET_RULES: dict[str, tuple[StepRule, ...]] = {
         ),
         # Final step (σ<0.400, e.g. β12 σ=0.2707 / β11 σ=0.3032):
         #   Boundary Dense (blocks 0-3, 46-49) + ultra-tight Sol (tau=0.90, aug=128) + 12% guard
+        StepRule(
+            sigma_ge=0.0,
+            mode="sparse",
+            tau=0.90,
+            token_aug=128,
+            layer_schedule="uniform",
+            extra_dense_spec="0-3,46-49",
+            sink_q_mode="full",
+            q_outlier_guard=0.12,
+        ),
+    ),
+    "singlepass_6_pika_safe": (
+        # Calibrated strictly to Pika H3 Flex official 6-NFE contract:
+        #   knots 1000/750/500/250/100/40/0 @ video_shift=12.0, audio_shift=3.0, sampler=lcm
+        #   sigmas: [1.000000, 0.972973, 0.923077, 0.800000, 0.571429, 0.333333, 0.0]
+        # Step 0 (σ=1.000): 100% dense to lock global layout, subject count & reference identity
+        StepRule(
+            sigma_ge=0.990,
+            mode="dense",
+            a3_enabled=False,
+        ),
+        # Step 1 (σ=0.973): Boundary Dense (0-3,46-49) + high-recall uniform Sol (tau=1.00, aug=128)
+        StepRule(
+            sigma_ge=0.950,
+            mode="sparse",
+            tau=1.00,
+            token_aug=128,
+            layer_schedule="uniform",
+            extra_dense_spec="0-3,46-49",
+            sink_q_mode="full",
+            q_outlier_guard=0.10,
+        ),
+        # Steps 2-3 (σ=0.923, 0.800): uniform mid-noise geometry & motion lock + kurtosis guard
+        StepRule(
+            sigma_ge=0.700,
+            mode="sparse",
+            tau=1.15,
+            token_aug=64,
+            layer_schedule="uniform",
+            sink_q_mode="full",
+            q_outlier_guard=0.10,
+        ),
+        # Step 4 (σ=0.571): low-noise detail refinement + Boundary Dense (0-3,46-49) + kurtosis guard
+        StepRule(
+            sigma_ge=0.450,
+            mode="sparse",
+            tau=1.00,
+            token_aug=64,
+            layer_schedule="uniform",
+            extra_dense_spec="0-3,46-49",
+            sink_q_mode="full",
+            q_outlier_guard=0.10,
+        ),
+        # Step 5 (σ=0.333): final detail lock — Boundary Dense + tight Sol (tau=0.90, aug=128) + 12% guard
         StepRule(
             sigma_ge=0.0,
             mode="sparse",

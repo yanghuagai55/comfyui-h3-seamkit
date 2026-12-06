@@ -1,16 +1,16 @@
 {
-  "last_link_id": 355,
+  "last_link_id": 357,
   "nodes": [
     {
       "outputs": [],
       "color": "#222",
       "widgets_values": [
-        "## Sulphur-3 + MiniMax H3 单采 1.33MP + 一步 RelayVSR x2 真 3K（8GB 显存 / 32GB 内存 · SeamKit v3.3 零 TeaCache 主力版）\n\n**架构原生零缓存极速主力（预计 3s ~6.2 分钟 / 5s ~10 分钟出真 3K `3072×1728`！）**：\n- **Pass-1 (`1536×864`, 1.33MP · v3.3 峰度小主体保护)**：真 `CONST-2M` 二阶多步 ODE（`#123`）+ `beta` 12 步（`#124`）+ 升级版 `singlepass_12_const_safe`（彻底取消中层 `u_shape_balanced` `aug=0` 盲区，全稀疏层 `uniform aug≥64` + SM89 零显存块内 Query 峰度小主体保护 `q_outlier_guard=0.10–0.12`，远景小脸清晰度追平 15 步全稠密且仅增加 ~17s！）；\n- **一步超分 (`RelayVSR x2`, `#210–#214`)**：1 步 `relayvsr_x2_lightx2v_int8_convrot` + **`MiniMaxH3StreamingVSRSave`**（`detail=0.30` 实测甜蜜点：彻底消除 `0.50` 导致的下巴黑边振铃与小脸发硬，同时保持背景鸟居/油纸伞刀锋锐利；流式直写 H.264/AAC MP4，额外内存 `< 0.2 GiB`，32GB 主机零 OOM！）。\n\n### 选型与核心配置说明\n1. **1.33MP + VSR 3K vs 原生 1080p 怎么选**：\n   - 日常/中近景/追求 3K 极速出片：用本工作流（`1.33 MP` + `detail=0.30`）；\n   - 超远景全身小脸/极致二次元眼神高光：直接把 `#115` 切到 `2.07 MP (1920×1088)` 或使用同目录 `workflow_sulphur3_singlepass_1080p_8gb.json`（+57% 原生像素，远景五官如蓝光原盘级锐利）。\n2. **底模与 VSR 权重**：`Sulphur-3_ref2va_w6a8.safetensors`（14.89 GiB）+ `relayvsr_x2_lightx2v_int8_convrot.safetensors` + `relayvsr_flash_vae_x2_fp32.safetensors`。\n3. **同时留存预超分备份**：`#92` 保存 1.33MP 原片，`#214` 流式直出 3K 最终成片（带原声 40Hz 立体声音轨）。\n4. **32GB 内存功耗提示**：跑 W6A8 建议去掉启动参数 `--disable-async-offload`，释放 4060 `~115W` 满血与 2-stream 异步预取。"
+        "## Pika H3 Flex 6 步 Ref2VA + DnA Source-KV + RelayVSR x2 真 3K（8GB 显存 · SeamKit v3.35 极速版）\n\n**6 NFE 单采直出 + 一步 3K 超分（预计 5s ~4.5–5.5 分钟出真 3K `3072×1728`！）**：\n- **Pika 官方 6 步 Ref2VA LoRA (`#145`)**：使用任务匹配的 `pika_h3_flex_ref2va_v1_bf16.safetensors` + 官方 6 步 LCM 契约（`#123 KSamplerSelect=lcm` + `#124 ManualSigmas` 精确 6 步节点 + `#200 video_shift=12 / audio_shift=3`）；\n- **专属步级稀疏调度 (`#201 sol_step_profile=singlepass_6_pika_safe`)**：Step 0 (`σ=1.0`) 全稠密锚定构图与五官，Step 1/4/5 边界层 `0-3,46-49` 稠密 + 高召回稀疏 + 块内峰度小主体保护 `q_outlier_guard=0.10–0.12`，Step 2–3 中段 `uniform(tau=1.15, aug=64)` 全速推进；\n- **DnA Source-KV 缓存 (`#201 step_cache_mode=dna_ref_auto`, arXiv:2612.06310)**：零显存占用，保持文本 token 全活、仅缓存固定时间步参考源 `(K,V)`；单图参考（占比 `<12%`）自动透明跳过，多图参考或 `<Video 1>` 动捕参考（占比 `≥12%`）自动触发跳过参考源 QKV/MLP/Sol Q-blocks，额外提速 1.25×–1.55×（如单图也想强制加速可改 `dna_ref`）；\n- **一步超分 (`RelayVSR x2`, `#210–#214`)**：`detail=0.30` 甜蜜点流式直出 3K H.264/AAC MP4，32GB 内存零 OOM。\n\n### 底模与 LoRA 强度搭配建议\n1. **当前默认（DaSiWa v5xs Turbo INT8 底模）**：`#145 strength_model = 0.65`（兼顾 DaSiWa 二次元审美与 Pika 6 步收敛，避免双重蒸馏过锐；可按画面在 `0.55–0.75` 微调）；\n2. **若切换官方非蒸馏 Ref2VA 底模**（如 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`）：请将 `#145 strength_model` 调至 **`1.0`**；\n3. **同时留存预超分备份**：`#92` 保存 1.33MP 原片，`#214` 流式直出 3K 最终成片。"
       ],
       "inputs": [],
       "flags": {},
       "type": "MarkdownNote",
-      "title": "Note: MiniMax H3",
+      "title": "Note: Pika 6-Step Ref2VA + DnA + VSR3K",
       "mode": 0,
       "bgcolor": "#000",
       "size": [
@@ -27,7 +27,7 @@
       },
       "order": 0,
       "widgets_values_named": {
-        "text": "## Sulphur-3 + MiniMax H3 单采 1.33MP + 一步 RelayVSR x2 真 3K（8GB 显存 / 32GB 内存 · SeamKit v3.3 零 TeaCache 主力版）\n\n**架构原生零缓存极速主力（预计 3s ~6.2 分钟 / 5s ~10 分钟出真 3K `3072×1728`！）**：\n- **Pass-1 (`1536×864`, 1.33MP · v3.3 峰度小主体保护)**：真 `CONST-2M` 二阶多步 ODE（`#123`）+ `beta` 12 步（`#124`）+ 升级版 `singlepass_12_const_safe`（彻底取消中层 `u_shape_balanced` `aug=0` 盲区，全稀疏层 `uniform aug≥64` + SM89 零显存块内 Query 峰度小主体保护 `q_outlier_guard=0.10–0.12`，远景小脸清晰度追平 15 步全稠密且仅增加 ~17s！）；\n- **一步超分 (`RelayVSR x2`, `#210–#214`)**：1 步 `relayvsr_x2_lightx2v_int8_convrot` + **`MiniMaxH3StreamingVSRSave`**（`detail=0.30` 实测甜蜜点：彻底消除 `0.50` 导致的下巴黑边振铃与小脸发硬，同时保持背景鸟居/油纸伞刀锋锐利；流式直写 H.264/AAC MP4，额外内存 `< 0.2 GiB`，32GB 主机零 OOM！）。\n\n### 选型与核心配置说明\n1. **1.33MP + VSR 3K vs 原生 1080p 怎么选**：\n   - 日常/中近景/追求 3K 极速出片：用本工作流（`1.33 MP` + `detail=0.30`）；\n   - 超远景全身小脸/极致二次元眼神高光：直接把 `#115` 切到 `2.07 MP (1920×1088)` 或使用同目录 `workflow_sulphur3_singlepass_1080p_8gb.json`（+57% 原生像素，远景五官如蓝光原盘级锐利）。\n2. **底模与 VSR 权重**：`Sulphur-3_ref2va_w6a8.safetensors`（14.89 GiB）+ `relayvsr_x2_lightx2v_int8_convrot.safetensors` + `relayvsr_flash_vae_x2_fp32.safetensors`。\n3. **同时留存预超分备份**：`#92` 保存 1.33MP 原片，`#214` 流式直出 3K 最终成片（带原声 40Hz 立体声音轨）。\n4. **32GB 内存功耗提示**：跑 W6A8 建议去掉启动参数 `--disable-async-offload`，释放 4060 `~115W` 满血与 2-stream 异步预取。"
+        "text": "## Pika H3 Flex 6 步 Ref2VA + DnA Source-KV + RelayVSR x2 真 3K（8GB 显存 · SeamKit v3.35 极速版）\n\n**6 NFE 单采直出 + 一步 3K 超分（预计 5s ~4.5–5.5 分钟出真 3K `3072×1728`！）**：\n- **Pika 官方 6 步 Ref2VA LoRA (`#145`)**：使用任务匹配的 `pika_h3_flex_ref2va_v1_bf16.safetensors` + 官方 6 步 LCM 契约（`#123 KSamplerSelect=lcm` + `#124 ManualSigmas` 精确 6 步节点 + `#200 video_shift=12 / audio_shift=3`）；\n- **专属步级稀疏调度 (`#201 sol_step_profile=singlepass_6_pika_safe`)**：Step 0 (`σ=1.0`) 全稠密锚定构图与五官，Step 1/4/5 边界层 `0-3,46-49` 稠密 + 高召回稀疏 + 块内峰度小主体保护 `q_outlier_guard=0.10–0.12`，Step 2–3 中段 `uniform(tau=1.15, aug=64)` 全速推进；\n- **DnA Source-KV 缓存 (`#201 step_cache_mode=dna_ref_auto`, arXiv:2612.06310)**：零显存占用，保持文本 token 全活、仅缓存固定时间步参考源 `(K,V)`；单图参考（占比 `<12%`）自动透明跳过，多图参考或 `<Video 1>` 动捕参考（占比 `≥12%`）自动触发跳过参考源 QKV/MLP/Sol Q-blocks，额外提速 1.25×–1.55×（如单图也想强制加速可改 `dna_ref`）；\n- **一步超分 (`RelayVSR x2`, `#210–#214`)**：`detail=0.30` 甜蜜点流式直出 3K H.264/AAC MP4，32GB 内存零 OOM。\n\n### 底模与 LoRA 强度搭配建议\n1. **当前默认（DaSiWa v5xs Turbo INT8 底模）**：`#145 strength_model = 0.65`（兼顾 DaSiWa 二次元审美与 Pika 6 步收敛，避免双重蒸馏过锐；可按画面在 `0.55–0.75` 微调）；\n2. **若切换官方非蒸馏 Ref2VA 底模**（如 `minimax_h3_ref2va_pruned_int8_convrot.safetensors`）：请将 `#145 strength_model` 调至 **`1.0`**；\n3. **同时留存预超分备份**：`#92` 保存 1.33MP 原片，`#214` 流式直出 3K 最终成片。"
       }
     },
     {
@@ -175,137 +175,99 @@
       "mode": 0,
       "outputs": [
         {
-          "name": "sampler",
+          "name": "SAMPLER",
+          "label": "SAMPLER",
+          "localized_name": "SAMPLER",
+          "type": "SAMPLER",
           "links": [
             255
-          ],
-          "label": "sampler",
-          "type": "SAMPLER",
-          "localized_name": "sampler"
+          ]
         }
       ],
       "size": [
         370,
-        90
+        70
       ],
       "pos": [
         -260,
         5190
       ],
       "widgets_values": [
-        "const_2m_midpoint",
-        1.5
+        "lcm"
       ],
       "inputs": [
         {
-          "widget": {
-            "name": "solver"
-          },
-          "name": "solver",
-          "label": "solver",
+          "name": "sampler_name",
+          "label": "sampler_name",
+          "localized_name": "sampler_name",
           "type": "COMBO",
-          "localized_name": "solver"
-        },
-        {
           "widget": {
-            "name": "max_order2_ratio"
+            "name": "sampler_name"
           },
-          "name": "max_order2_ratio",
-          "label": "max_order2_ratio",
-          "type": "FLOAT",
-          "localized_name": "max_order2_ratio"
+          "link": null
         }
       ],
       "flags": {},
       "id": 123,
-      "type": "MiniMaxH3Const2MSampler",
+      "type": "KSamplerSelect",
       "properties": {
         "widget_ue_connectable": {},
-        "Node name for S&R": "MiniMaxH3Const2MSampler"
+        "Node name for S&R": "KSamplerSelect"
       },
       "order": 4,
       "widgets_values_named": {
-        "solver": "const_2m_midpoint",
-        "max_order2_ratio": 1.5
+        "sampler_name": "lcm"
       },
-      "title": "MiniMax H3 CONST-2M ODE Sampler"
+      "title": "KSamplerSelect (Pika 6-Step LCM)"
     },
     {
       "mode": 0,
       "outputs": [
         {
           "name": "SIGMAS",
-          "links": [
-            256,
-            337
-          ],
           "label": "SIGMAS",
+          "localized_name": "SIGMAS",
           "type": "SIGMAS",
-          "localized_name": "SIGMAS"
+          "links": [
+            256
+          ]
         }
       ],
       "size": [
-        532.3860634762818,
-        156.4561657935319
+        532,
+        96
       ],
       "pos": [
         -260,
         5310
       ],
       "widgets_values": [
-        "beta",
-        12,
-        1
+        "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
       ],
       "inputs": [
         {
-          "name": "model",
-          "link": 334,
-          "label": "model",
-          "type": "MODEL",
-          "localized_name": "model"
-        },
-        {
+          "name": "sigmas",
+          "label": "sigmas",
+          "localized_name": "sigmas",
+          "type": "STRING",
           "widget": {
-            "name": "scheduler"
+            "name": "sigmas"
           },
-          "name": "scheduler",
-          "label": "scheduler",
-          "type": "COMBO",
-          "localized_name": "scheduler"
-        },
-        {
-          "widget": {
-            "name": "steps"
-          },
-          "name": "steps",
-          "label": "steps",
-          "type": "INT",
-          "localized_name": "steps"
-        },
-        {
-          "widget": {
-            "name": "denoise"
-          },
-          "name": "denoise",
-          "label": "denoise",
-          "type": "FLOAT",
-          "localized_name": "denoise"
+          "link": null
         }
       ],
       "flags": {},
       "id": 124,
-      "type": "BasicScheduler",
+      "type": "ManualSigmas",
       "properties": {
         "widget_ue_connectable": {},
-        "Node name for S&R": "BasicScheduler"
+        "Node name for S&R": "ManualSigmas"
       },
       "order": 36,
       "widgets_values_named": {
-        "scheduler": "beta",
-        "steps": 12,
-        "denoise": 1
-      }
+        "sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
+      },
+      "title": "ManualSigmas (Pika 6-Step Shift=12)"
     },
     {
       "mode": 0,
@@ -405,7 +367,7 @@
       "inputs": [
         {
           "name": "model",
-          "link": 338,
+          "link": 357,
           "label": "model",
           "type": "MODEL",
           "localized_name": "model"
@@ -842,7 +804,7 @@
         4940
       ],
       "widgets_values": [
-        "Sulphur-3_ref2va_w6a8.safetensors",
+        "dasiwa_minimax_h3_ref2va_v5xs_pruned_graviton_turbo_int8_row-wise_convrot_runtime_mixed.safetensors",
         "default"
       ],
       "inputs": [
@@ -882,7 +844,7 @@
       },
       "order": 9,
       "widgets_values_named": {
-        "unet_name": "Sulphur-3_ref2va_w6a8.safetensors",
+        "unet_name": "dasiwa_minimax_h3_ref2va_v5xs_pruned_graviton_turbo_int8_row-wise_convrot_runtime_mixed.safetensors",
         "weight_dtype": "default"
       }
     },
@@ -1119,7 +1081,7 @@
         4922.221262502476
       ],
       "widgets_values": [
-        "video/Sulphur3_13MP_preVSR",
+        "video/Pika6Step_13MP_preVSR",
         "auto",
         "auto",
         "auto"
@@ -1180,7 +1142,7 @@
       "order": 43,
       "widgets_values_named": {
         "codec": "auto",
-        "filename_prefix": "video/Sulphur3_13MP_preVSR",
+        "filename_prefix": "video/Pika6Step_13MP_preVSR",
         "format": "auto",
         "format.codec": "auto"
       }
@@ -1558,7 +1520,7 @@
         {
           "name": "model",
           "type": "MODEL",
-          "link": 345,
+          "link": 356,
           "label": "model"
         },
         {
@@ -1908,8 +1870,7 @@
           "name": "model",
           "type": "MODEL",
           "links": [
-            334,
-            335
+            357
           ],
           "label": "model"
         }
@@ -1941,10 +1902,10 @@
         0.65,
         "exact_only",
         "auto",
-        "singlepass_12_const_safe",
+        "singlepass_6_pika_safe",
         "",
         "auto",
-        "off",
+        "dna_ref_auto",
         0.06,
         2,
         0.0,
@@ -1978,10 +1939,10 @@
         "route3_max_sigma": 0.65,
         "route3_key_bias_mode": "exact_only",
         "sm89_l2_token_chunk": "auto",
-        "sol_step_profile": "singlepass_12_const_safe",
+        "sol_step_profile": "singlepass_6_pika_safe",
         "sol_step_rules": "",
         "quant_fast_path": "auto",
-        "step_cache_mode": "off",
+        "step_cache_mode": "dna_ref_auto",
         "step_cache_threshold": 0.06,
         "step_cache_max_hits": 2,
         "teacache_budget": 0.0,
@@ -1993,231 +1954,6 @@
       },
       "color": "#1e3a5f",
       "bgcolor": "#0f243d"
-    },
-    {
-      "id": 202,
-      "type": "MiniMaxH3SafeCorrectorLoader",
-      "title": "H3 Safe Corrector 加载 (可选 · 默认 Bypass 关，Ctrl+B 启用)",
-      "pos": [
-        -1490,
-        4660
-      ],
-      "size": [
-        420,
-        100
-      ],
-      "flags": {},
-      "order": 15,
-      "mode": 4,
-      "inputs": [
-        {
-          "name": "corrector",
-          "type": "COMBO",
-          "widget": {
-            "name": "corrector"
-          },
-          "link": null
-        },
-        {
-          "name": "storage_mode",
-          "type": "COMBO",
-          "widget": {
-            "name": "storage_mode"
-          },
-          "link": null
-        }
-      ],
-      "outputs": [
-        {
-          "name": "corrector",
-          "type": "H3_CORRECTOR",
-          "links": [
-            336
-          ],
-          "label": "corrector"
-        },
-        {
-          "name": "report_json",
-          "type": "STRING",
-          "links": [],
-          "label": "report_json"
-        }
-      ],
-      "properties": {
-        "Node name for S&R": "MiniMaxH3SafeCorrectorLoader"
-      },
-      "widgets_values": [
-        "s3_corrector.safetensors",
-        "mmap_bf16_stream"
-      ],
-      "widgets_values_named": {
-        "corrector": "s3_corrector.safetensors",
-        "storage_mode": "mmap_bf16_stream"
-      },
-      "color": "#2d3a1e",
-      "bgcolor": "#1a2410"
-    },
-    {
-      "id": 203,
-      "type": "MiniMaxH3SafeCorrectorApply",
-      "title": "H3 Safe Corrector 应用 (可选 earlyCorr · 默认 Bypass，Ctrl+B 启用)",
-      "pos": [
-        120,
-        4480
-      ],
-      "size": [
-        400,
-        310
-      ],
-      "flags": {},
-      "order": 37,
-      "mode": 4,
-      "inputs": [
-        {
-          "name": "model",
-          "type": "MODEL",
-          "link": 335,
-          "label": "model"
-        },
-        {
-          "name": "corrector",
-          "type": "H3_CORRECTOR",
-          "link": 336,
-          "label": "corrector"
-        },
-        {
-          "name": "strength",
-          "type": "FLOAT",
-          "widget": {
-            "name": "strength"
-          },
-          "link": null
-        },
-        {
-          "name": "budget_fraction",
-          "type": "FLOAT",
-          "widget": {
-            "name": "budget_fraction"
-          },
-          "link": null
-        },
-        {
-          "name": "velocity_floor",
-          "type": "FLOAT",
-          "widget": {
-            "name": "velocity_floor"
-          },
-          "link": null
-        },
-        {
-          "name": "start_step",
-          "type": "INT",
-          "widget": {
-            "name": "start_step"
-          },
-          "link": null
-        },
-        {
-          "name": "end_step",
-          "type": "INT",
-          "widget": {
-            "name": "end_step"
-          },
-          "link": null
-        },
-        {
-          "name": "correction_interval",
-          "type": "INT",
-          "widget": {
-            "name": "correction_interval"
-          },
-          "link": null
-        },
-        {
-          "name": "always_correct_last",
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "always_correct_last"
-          },
-          "link": null
-        },
-        {
-          "name": "attn_backend",
-          "type": "COMBO",
-          "widget": {
-            "name": "attn_backend"
-          },
-          "link": null
-        },
-        {
-          "name": "head_chunks",
-          "type": "INT",
-          "widget": {
-            "name": "head_chunks"
-          },
-          "link": null
-        },
-        {
-          "name": "token_chunk_size",
-          "type": "INT",
-          "widget": {
-            "name": "token_chunk_size"
-          },
-          "link": null
-        },
-        {
-          "name": "sigmas",
-          "type": "SIGMAS",
-          "link": 337,
-          "shape": 7,
-          "label": "sigmas"
-        }
-      ],
-      "outputs": [
-        {
-          "name": "model",
-          "type": "MODEL",
-          "links": [
-            338
-          ],
-          "label": "model"
-        },
-        {
-          "name": "report_json",
-          "type": "STRING",
-          "links": [],
-          "label": "report_json"
-        }
-      ],
-      "properties": {
-        "Node name for S&R": "MiniMaxH3SafeCorrectorApply"
-      },
-      "widgets_values": [
-        1.0,
-        0.5,
-        0.001,
-        0,
-        4,
-        2,
-        false,
-        "sage_auto",
-        0,
-        4096
-      ],
-      "widgets_values_named": {
-        "strength": 1.0,
-        "budget_fraction": 0.5,
-        "velocity_floor": 0.001,
-        "start_step": 0,
-        "end_step": 4,
-        "correction_interval": 2,
-        "always_correct_last": false,
-        "attn_backend": "sage_auto",
-        "head_chunks": 0,
-        "token_chunk_size": 4096
-      },
-      "color": "#2d3a1e",
-      "bgcolor": "#1a2410"
     },
     {
       "id": 204,
@@ -2623,16 +2359,84 @@
         0.3,
         24,
         15,
-        "Sulphur3/S3_13MP_VSR3K"
+        "Pika6Step/Pika6Step_13MP_VSR3K"
       ],
       "widgets_values_named": {
         "detail": 0.3,
         "frame_rate": 24,
         "crf": 15,
-        "filename_prefix": "Sulphur3/S3_13MP_VSR3K"
+        "filename_prefix": "Pika6Step/Pika6Step_13MP_VSR3K"
       },
       "color": "#1e3a5f",
       "bgcolor": "#0f243d"
+    },
+    {
+      "id": 145,
+      "type": "LoraLoaderModelOnly",
+      "pos": [
+        -1490,
+        4680
+      ],
+      "size": [
+        640,
+        90
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "label": "model",
+          "localized_name": "model",
+          "type": "MODEL",
+          "link": 345
+        },
+        {
+          "name": "lora_name",
+          "label": "lora_name",
+          "localized_name": "lora_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "lora_name"
+          },
+          "link": null
+        },
+        {
+          "name": "strength_model",
+          "label": "strength_model",
+          "localized_name": "strength_model",
+          "type": "FLOAT",
+          "widget": {
+            "name": "strength_model"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "label": "MODEL",
+          "localized_name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            356
+          ]
+        }
+      ],
+      "title": "Pika H3 Flex 6-Step Ref2VA LoRA",
+      "properties": {
+        "widget_ue_connectable": {},
+        "Node name for S&R": "LoraLoaderModelOnly"
+      },
+      "widgets_values": [
+        "pika_h3_flex_ref2va_v1_bf16.safetensors",
+        0.65
+      ],
+      "widgets_values_named": {
+        "lora_name": "pika_h3_flex_ref2va_v1_bf16.safetensors",
+        "strength_model": 0.65
+      }
     }
   ],
   "extra": {
@@ -2878,46 +2682,6 @@
       "MODEL"
     ],
     [
-      334,
-      201,
-      0,
-      124,
-      0,
-      "MODEL"
-    ],
-    [
-      335,
-      201,
-      0,
-      203,
-      0,
-      "MODEL"
-    ],
-    [
-      336,
-      202,
-      0,
-      203,
-      1,
-      "H3_CORRECTOR"
-    ],
-    [
-      337,
-      124,
-      0,
-      203,
-      12,
-      "SIGMAS"
-    ],
-    [
-      338,
-      203,
-      0,
-      126,
-      0,
-      "MODEL"
-    ],
-    [
       339,
       119,
       0,
@@ -2969,7 +2733,7 @@
       345,
       127,
       0,
-      200,
+      145,
       0,
       "MODEL"
     ],
@@ -3052,6 +2816,22 @@
       214,
       3,
       "AUDIO"
+    ],
+    [
+      356,
+      145,
+      0,
+      200,
+      0,
+      "MODEL"
+    ],
+    [
+      357,
+      201,
+      0,
+      126,
+      0,
+      "MODEL"
     ]
   ],
   "id": "e3f2b845-8f2c-4b5a-9caf-eac1029d3e7e",

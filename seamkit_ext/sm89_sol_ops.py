@@ -232,6 +232,12 @@ def _bind_symbols(lib: ctypes.CDLL) -> None:
     ]
     lib.h3_sm89_sol_apply_q_outlier_guard.restype = ctypes.c_int
 
+    lib.h3_sm89_sol_mask_q_prefix.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.h3_sm89_sol_mask_q_prefix.restype = ctypes.c_int
+
     lib.h3_sm89_sol_route_and_token.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -582,6 +588,8 @@ def sm89_sol_attn_chunked(
     p1_stride: int = 1,
     diag_span: int = 2,
     q_outlier_guard: float = 0.0,
+    q_skip_blocks: int = 0,
+    q_skip_range: tuple[int, int] | None = None,
     allow_kitchen_fallback: bool = True,
 ):
     """SM89 standalone chunked-producer Sol-Attn with dual-engine (2A / 2C) dispatch.
@@ -696,6 +704,13 @@ def sm89_sol_attn_chunked(
     produce(kmean_c, vscale_c, v_mode)
 
     sb, sq = _sink_pair(sink_blocks), _sink_pair(sink_q)
+    if q_skip_range is not None:
+        q_skip_lo, q_skip_hi = max(0, int(q_skip_range[0])), max(0, int(q_skip_range[1]))
+    else:
+        q_skip_lo, q_skip_hi = 0, max(0, int(q_skip_blocks))
+    has_q_skip = q_skip_hi > q_skip_lo
+    if has_q_skip and q_skip_lo == 0:
+        sq = (max(sq[0], q_skip_hi), max(sq[1], q_skip_hi))
     out = torch.empty((1, t, h, d), dtype=torch.bfloat16, device=dev)
     kmean_next = torch.empty((h, d), dtype=torch.float32, device=dev)
     vamax_out = torch.empty((h, d), dtype=torch.float32, device=dev)
@@ -723,19 +738,38 @@ def sm89_sol_attn_chunked(
         raise RuntimeError(f"h3_sm89_sol_finish rc={rc}")
 
     if float(q_outlier_guard) > 0.0 and thr_t is None:
+        if has_q_skip:
+            sq_guard_lo = min(sq[0], q_skip_lo) if sq[1] > sq[0] else q_skip_lo
+            sq_guard_hi = max(sq[1], q_skip_hi)
+        else:
+            sq_guard_lo, sq_guard_hi = sq[0], sq[1]
         rc = lib.h3_sm89_sol_apply_q_outlier_guard(
             ctypes.c_void_p(int(ws.data_ptr())),
             ctypes.c_int(t),
             ctypes.c_int(h),
             ctypes.c_int(n_tok),
-            ctypes.c_int(sq[0]),
-            ctypes.c_int(sq[1]),
+            ctypes.c_int(sq_guard_lo),
+            ctypes.c_int(sq_guard_hi),
             ctypes.c_float(float(q_outlier_guard)),
             ctypes.c_float(0.55),
             ctypes.c_void_p(stream),
         )
         if rc != 0:
             raise RuntimeError(f"h3_sm89_sol_apply_q_outlier_guard rc={rc}")
+
+    if has_q_skip and thr_t is None:
+        rc = lib.h3_sm89_sol_mask_q_prefix(
+            ctypes.c_void_p(int(ws.data_ptr())),
+            ctypes.c_int(t),
+            ctypes.c_int(h),
+            ctypes.c_int(n_tok),
+            ctypes.c_int(q_skip_lo),
+            ctypes.c_int(q_skip_hi),
+            ctypes.c_int(0),
+            ctypes.c_void_p(stream),
+        )
+        if rc != 0:
+            raise RuntimeError(f"h3_sm89_sol_mask_q_prefix(pre) rc={rc}")
 
     rc = lib.h3_sm89_sol_route_and_token(
         ctypes.c_void_p(int(ws.data_ptr())),
@@ -759,6 +793,20 @@ def sm89_sol_attn_chunked(
     )
     if rc != 0:
         raise RuntimeError(f"h3_sm89_sol_route_and_token rc={rc}")
+
+    if has_q_skip:
+        rc = lib.h3_sm89_sol_mask_q_prefix(
+            ctypes.c_void_p(int(ws.data_ptr())),
+            ctypes.c_int(t),
+            ctypes.c_int(h),
+            ctypes.c_int(n_tok),
+            ctypes.c_int(q_skip_lo),
+            ctypes.c_int(q_skip_hi),
+            ctypes.c_int(1),
+            ctypes.c_void_p(stream),
+        )
+        if rc != 0:
+            raise RuntimeError(f"h3_sm89_sol_mask_q_prefix(post) rc={rc}")
 
     _dispatch_exact(
         lib, ws, p, out, blen_ptr,
@@ -793,6 +841,8 @@ def sm89_sol_attn(
     p1_stride: int = 1,
     diag_span: int = 2,
     q_outlier_guard: float = 0.0,
+    q_skip_blocks: int = 0,
+    q_skip_range: tuple[int, int] | None = None,
     allow_kitchen_fallback: bool = True,
 ) -> torch.Tensor:
     """SM89 standalone direct Sol-Attn over ``[1, T, H, 128]`` BF16 tensors."""
@@ -889,6 +939,13 @@ def sm89_sol_attn(
         raise RuntimeError(f"h3_sm89_sol_preprocess rc={rc}")
 
     sb, sq = _sink_pair(sink_blocks), _sink_pair(sink_q)
+    if q_skip_range is not None:
+        q_skip_lo, q_skip_hi = max(0, int(q_skip_range[0])), max(0, int(q_skip_range[1]))
+    else:
+        q_skip_lo, q_skip_hi = 0, max(0, int(q_skip_blocks))
+    has_q_skip = q_skip_hi > q_skip_lo
+    if has_q_skip and q_skip_lo == 0:
+        sq = (max(sq[0], q_skip_hi), max(sq[1], q_skip_hi))
     thr_t = (
         _topk_threshold_from_ws(ws, p, h, topk_ratio, float(scale), lengths, sb, kc_is_means=True)
         if float(topk_ratio) > 0.0
@@ -896,19 +953,38 @@ def sm89_sol_attn(
     )
 
     if float(q_outlier_guard) > 0.0 and thr_t is None:
+        if has_q_skip:
+            sq_guard_lo = min(sq[0], q_skip_lo) if sq[1] > sq[0] else q_skip_lo
+            sq_guard_hi = max(sq[1], q_skip_hi)
+        else:
+            sq_guard_lo, sq_guard_hi = sq[0], sq[1]
         rc = lib.h3_sm89_sol_apply_q_outlier_guard(
             ctypes.c_void_p(int(ws.data_ptr())),
             ctypes.c_int(t),
             ctypes.c_int(h),
             ctypes.c_int(n_tok),
-            ctypes.c_int(sq[0]),
-            ctypes.c_int(sq[1]),
+            ctypes.c_int(sq_guard_lo),
+            ctypes.c_int(sq_guard_hi),
             ctypes.c_float(float(q_outlier_guard)),
             ctypes.c_float(0.55),
             ctypes.c_void_p(stream),
         )
         if rc != 0:
             raise RuntimeError(f"h3_sm89_sol_apply_q_outlier_guard rc={rc}")
+
+    if has_q_skip and thr_t is None:
+        rc = lib.h3_sm89_sol_mask_q_prefix(
+            ctypes.c_void_p(int(ws.data_ptr())),
+            ctypes.c_int(t),
+            ctypes.c_int(h),
+            ctypes.c_int(n_tok),
+            ctypes.c_int(q_skip_lo),
+            ctypes.c_int(q_skip_hi),
+            ctypes.c_int(0),
+            ctypes.c_void_p(stream),
+        )
+        if rc != 0:
+            raise RuntimeError(f"h3_sm89_sol_mask_q_prefix(pre) rc={rc}")
 
     rc = lib.h3_sm89_sol_route_and_token(
         ctypes.c_void_p(int(ws.data_ptr())),
@@ -932,6 +1008,20 @@ def sm89_sol_attn(
     )
     if rc != 0:
         raise RuntimeError(f"h3_sm89_sol_route_and_token rc={rc}")
+
+    if has_q_skip:
+        rc = lib.h3_sm89_sol_mask_q_prefix(
+            ctypes.c_void_p(int(ws.data_ptr())),
+            ctypes.c_int(t),
+            ctypes.c_int(h),
+            ctypes.c_int(n_tok),
+            ctypes.c_int(q_skip_lo),
+            ctypes.c_int(q_skip_hi),
+            ctypes.c_int(1),
+            ctypes.c_void_p(stream),
+        )
+        if rc != 0:
+            raise RuntimeError(f"h3_sm89_sol_mask_q_prefix(post) rc={rc}")
 
     _dispatch_exact(
         lib, ws, p, out, blen_ptr,

@@ -214,10 +214,43 @@ def test_singlepass_12_const_safe_schedule_knots():
     print("[PASS] test_singlepass_12_const_safe_schedule_knots")
 
 
+def test_singlepass_6_pika_safe_schedule_knots():
+    """Verify every knot of Pika H3 Flex 6-step official sigmas hits exact P0 bands."""
+    assert "singlepass_6_pika_safe" in ss.STEP_PROFILES
+    assert "singlepass_6_pika_safe" in ss.SELF_GOVERNING_PROFILES
+    pika_sigmas = [1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333]
+    for k, sig in enumerate(pika_sigmas):
+        dec = ss.resolve_step_decision(
+            "singlepass_6_pika_safe",
+            "",
+            cur_sigma=sig,
+            base_tau=1.3,
+            base_aug=64,
+            base_schedule="uniform",
+        )
+        assert dec is not None
+        if k == 0:
+            assert dec.force_dense is True
+        elif k == 1:
+            assert not dec.force_dense and abs(dec.tau - 1.00) < 1e-6 and dec.token_aug == 128
+            assert dec.extra_dense_spec == "0-3,46-49" and dec.q_outlier_guard >= 0.10
+        elif k in (2, 3):
+            assert not dec.force_dense and abs(dec.tau - 1.15) < 1e-6 and dec.token_aug == 64
+            assert dec.extra_dense_spec == "" and dec.q_outlier_guard >= 0.10
+        elif k == 4:
+            assert not dec.force_dense and abs(dec.tau - 1.00) < 1e-6 and dec.token_aug == 64
+            assert dec.extra_dense_spec == "0-3,46-49" and dec.q_outlier_guard >= 0.10
+        else:
+            assert not dec.force_dense and abs(dec.tau - 0.90) < 1e-6 and dec.token_aug == 128
+            assert dec.extra_dense_spec == "0-3,46-49" and dec.q_outlier_guard >= 0.12
+    print("[PASS] test_singlepass_6_pika_safe_schedule_knots")
+
+
 if __name__ == "__main__":
     t0 = time.time()
     test_exact_linear_const_trajectory()
     test_curved_const_ode_beats_15step_simple_euler()
     test_nested_tensor_av_pack_and_node_schema()
     test_singlepass_12_const_safe_schedule_knots()
+    test_singlepass_6_pika_safe_schedule_knots()
     print(f"\nALL test_const_ode_sampler TESTS PASSED in {time.time() - t0:.2f}s")
